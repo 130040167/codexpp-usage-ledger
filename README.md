@@ -4,6 +4,8 @@
 
 用量簿基于 [Codex++ 脚本市场原来的 Daily Usage 脚本](https://github.com/BigPizzaV3/CodexPlusPlusScriptMarket/blob/main/scripts/codex-daily-token-usage.js)，感谢原作者和社区贡献者。
 
+> **兼容性：完整功能暂需等待 Codex++ 更新。** 持久用量快照、供应商证据和工具历史依赖 Codex++ 宿主接口；旧版宿主不能保证完整展示本文中的功能。宿主进展见 [Codex++ #3306](https://github.com/BigPizzaV3/CodexPlusPlus/issues/3306)。
+
 ![用量簿概览：周用量、供应商分布与工具调用](./usage-ledger.png)
 
 ## 用量与费用

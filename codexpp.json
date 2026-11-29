@@ -1,7 +1,7 @@
 {
   "id": "daily-token-usage",
   "name": "用量簿 · Usage Ledger",
-  "version": "2.1.56",
+  "version": "2.1.57",
   "description": "查看 Codex 的 Token 用量、估算费用和工具调用；完整功能需等待 Codex++ 宿主更新。",
   "engines": {
     "codexpp": 1

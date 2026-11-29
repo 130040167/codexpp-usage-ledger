@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex Daily Token Usage
 // @namespace    codex-plus-plus
-// @version      2.1.56
+// @version      2.1.57
 // @description  使用 Codex++ 快照展示用量与工具执行。
 // @match        app://-/*
 // @run-at       document-start
@@ -10,8 +10,8 @@
 codexPlus.extension((ctx) => {
   "use strict";
 
-  const VERSION = "2.1.56";
-  const BUILD_ID = "2.1.56-daily-stable-details";
+  const VERSION = "2.1.57";
+  const BUILD_ID = "2.1.57-daily-source-selection";
   const API_KEY = "__codexDailyTokenUsage";
   const ROOT_ID = "codex-daily-token-usage";
   const PANEL_ID = "codex-daily-token-usage-panel";
@@ -670,12 +670,28 @@ codexPlus.extension((ctx) => {
       if (wholeDaysOnly && !whole) continue;
       const complete = coverage[key] === "complete";
       if (retainCoverage && complete) coverageDays[key] = "complete";
-      if (whole && !complete && legacy[key] && start < legacyEnd && start < today) {
-        rows.push({ ...legacy[key], date: key, legacy: true });
+      const day = native.get(key);
+      const archived = legacy[key];
+      let useLegacy = whole && !complete && archived && start < legacyEnd && start < today;
+      if (useLegacy && day && response.source === COMMITTED_SOURCE) {
+        const current = day.usage;
+        const saved = archived.usage;
+        // 比较整日已记账用量，只选一个来源，不推定覆盖完整。
+        useLegacy = !(day.recordCount >= archived.recordCount &&
+          current.inputTokens >= saved.inputTokens && current.outputTokens >= saved.outputTokens &&
+          (saved.cachedKnown === false || saved.cachedInputTokens == null ||
+            current.cachedKnown !== false && current.cachedInputTokens != null &&
+            current.cachedInputTokens >= saved.cachedInputTokens) &&
+          (saved.reasoningKnown === false || saved.reasoningOutputTokens == null ||
+            current.reasoningKnown !== false && current.reasoningOutputTokens != null &&
+            current.reasoningOutputTokens >= saved.reasoningOutputTokens));
+      }
+      if (useLegacy) {
+        rows.push({ ...archived, date: key, legacy: true });
         legacyUsed = true;
         uncertain = true;
-      } else if (native.has(key)) {
-        rows.push(native.get(key));
+      } else if (day) {
+        rows.push(day);
         uncertain ||= !complete;
         if (complete) coveredDays++;
       } else if (complete) {
