@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex Daily Token Usage
 // @namespace    codex-plus-plus
-// @version      2.1.57
+// @version      2.1.58
 // @description  使用 Codex++ 快照展示用量与工具执行。
 // @match        app://-/*
 // @run-at       document-start
@@ -10,8 +10,8 @@
 codexPlus.extension((ctx) => {
   "use strict";
 
-  const VERSION = "2.1.57";
-  const BUILD_ID = "2.1.57-daily-source-selection";
+  const VERSION = "2.1.58";
+  const BUILD_ID = "2.1.58-supplier-distribution";
   const API_KEY = "__codexDailyTokenUsage";
   const ROOT_ID = "codex-daily-token-usage";
   const PANEL_ID = "codex-daily-token-usage-panel";
@@ -21,6 +21,7 @@ codexPlus.extension((ctx) => {
   const THEME_STORAGE_KEY = "__codexDailyTokenUsageTheme";
   const NUMBER_STORAGE_KEY = "__codexDailyTokenUsageNumberMode";
   const TREND_STORAGE_KEY = "__codexDailyTokenUsageTrendMetric";
+  const DISTRIBUTION_STORAGE_KEY = "__codexDailyTokenUsageDistribution";
   const PRICE_FIELDS = ["input", "cachedInput", "output"];
   const UNKNOWN_MODEL = "Unknown";
   const COMMITTED_SOURCE = "persistent-local-rollout";
@@ -275,6 +276,8 @@ codexPlus.extension((ctx) => {
   let themeMode = readSetting(THEME_STORAGE_KEY, "auto");
   let compactNumbers = readSetting(NUMBER_STORAGE_KEY, "compact") !== "exact";
   let trendMetric = readSetting(TREND_STORAGE_KEY, "tokens");
+  let bySupplier = readSetting(DISTRIBUTION_STORAGE_KEY, "model") === "supplier";
+  let visibleDistribution = new Map();
   let priceConfig = readPriceConfig();
   let providerPrices = null;
   let providerPricesAt = 0;
@@ -560,12 +563,16 @@ codexPlus.extension((ctx) => {
       window.codexPlus.call(route, query, history ? undefined : { timeout: REQUEST_TIMEOUT_MS }));
     task.promise = Promise.race([transport, cancelled, ...deadlines]).then(response => {
       if (destroyed || task.cancelled || inFlight.get(key) !== task) return null;
+      if (history && response?.status === "unavailable" && response.enabled === false) {
+        throw Object.assign(new Error("无法读取本机用量历史"), { code: "usage-history-disabled" });
+      }
       if (!response || ["unavailable", "not-ready", "error", "failed"].includes(response.status)) {
         throw new Error(response?.enabled === false ? "宿主用量索引未启用" :
           response?.scan?.storageError ? "宿主索引存储受限" : "宿主索引尚未就绪");
       }
       if (route === "/usage/history" &&
-          response.source !== COMMITTED_SOURCE && response.source !== "structured-local-rollout") {
+          response.source !== COMMITTED_SOURCE && response.source !== "structured-local-rollout" &&
+          !(response.status === "partial" && !response.source && response.scan?.processing)) {
         if (response.scan?.processing) throw new Error("正在准备宿主用量快照");
         throw new Error("宿主返回了无法识别的用量数据");
       }
@@ -574,10 +581,12 @@ codexPlus.extension((ctx) => {
     }).catch(error => {
       if (!destroyed && !task.cancelled && inFlight.get(key) === task) {
         const count = (failures.get(key)?.count || 0) + 1;
+        const permissionBlocked = error.code === "usage-history-disabled";
         remember(failures, key, {
           count,
-          retryAt: Date.now() + BACKOFF_MS[Math.min(count - 1, BACKOFF_MS.length - 1)],
+          retryAt: Date.now() + (permissionBlocked ? POLL_MS : BACKOFF_MS[Math.min(count - 1, BACKOFF_MS.length - 1)]),
           message: error.message || "读取失败",
+          permissionBlocked,
           unsupported: /未开放的路由|unknown bridge path/i.test(error.message || ""),
         }, 64);
       }
@@ -889,7 +898,8 @@ codexPlus.extension((ctx) => {
           providerIdsByName.get(providerId || provider) || providerId || provider;
         const key = providerUnconfirmed ? JSON.stringify([role]) : JSON.stringify([providerKey, role]);
         let old = model.providers.get(key);
-        old ||= { provider, role, total: 0, calls: 0, cost: 0, unpriced: false, pricedAny: false, inferred: false };
+        old ||= { providerKey: providerUnconfirmed ? null : providerKey, provider, role,
+          total: 0, calls: 0, cost: 0, unpriced: false, pricedAny: false, inferred: false };
         if (providerId && row.providerName) old.provider = provider;
         old.total += part.input + part.output;
         old.calls += part.calls;
@@ -1038,7 +1048,7 @@ codexPlus.extension((ctx) => {
     const existing = historyWork.get(key);
     if (existing) {
       if (includeTrend && !existing.includesTrend) {
-        return existing.then(snapshot => snapshot && !destroyed && !document.hidden
+        return existing.then(() => !destroyed && !document.hidden && opened && selectionKey(selection()) === key
           ? loadHistory(value, force, true) : null);
       }
       return existing;
@@ -1052,8 +1062,9 @@ codexPlus.extension((ctx) => {
         return null;
       }
       try {
-        if (opened && !document.hidden && selectionKey(selection()) === key) {
-          if (response.archiveRecovery?.status === "pending") {
+        const preparing = !response.source;
+        if (opened && !document.hidden && selectionKey(selection()) === key && (includeTrend || value.calendarDays)) {
+          if (preparing || response.archiveRecovery?.status === "pending") {
             archiveRefreshUntil ||= Date.now() + 20000;
             if (archiveRefreshTimer === null && Date.now() < archiveRefreshUntil) {
               archiveRefreshTimer = window.setTimeout(() => {
@@ -1065,6 +1076,7 @@ codexPlus.extension((ctx) => {
             stopArchiveRefresh();
           }
         }
+        if (preparing) return snapshots.get(key) || null;
         const revision = response.revision ?? response.updatedAt;
         const scoped = value.sessionId ? response.scopedUsage : null;
         const countStatus = scoped?.countStatus ?? response.countStatus;
@@ -1215,7 +1227,8 @@ codexPlus.extension((ctx) => {
         void preloadMainViews();
         return;
       }
-      await loadHistory(value, false, false);
+      const cached = snapshots.has(key);
+      await loadHistory(value, false, cached && !value.calendarDays);
       if (selectionTimer !== timer) return;
       selectionTimer = null;
       if (destroyed || document.hidden || !opened || selectionKey(selection()) !== key) return;
@@ -1223,7 +1236,7 @@ codexPlus.extension((ctx) => {
       selectionDetailsTimer = window.setTimeout(() => {
         selectionDetailsTimer = null;
         if (destroyed || document.hidden || !opened || selectionKey(selection()) !== key) return;
-        if (!value.calendarDays) void loadHistory(value);
+        if (!cached && !value.calendarDays) void loadHistory(value);
         void preloadExecutions(value);
         void preloadMainViews();
       }, SELECTION_DELAY_MS);
@@ -2216,6 +2229,8 @@ codexPlus.extension((ctx) => {
       #${PANEL_ID} .codex-daily-command{border:1px solid var(--line);border-radius:4px;padding:5px 8px;white-space:nowrap}
       #${PANEL_ID} .codex-daily-command:hover{background:var(--hover)}
       #${PANEL_ID} .codex-daily-scroll-body{flex:1 1 auto;min-height:0;padding:14px 14px 0;overflow-x:hidden;overflow-y:auto;overflow-anchor:none;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent;scrollbar-gutter:stable;scroll-padding-bottom:42px}
+      #${PANEL_ID} .codex-daily-permission:not(:empty){margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--line);color:var(--text);font-size:12px;line-height:1.55;overflow-wrap:anywhere}
+      #${PANEL_ID} .codex-daily-permission ol{margin:4px 0 0;padding-inline-start:1.5em;list-style-type:decimal}
       #${PANEL_ID} .codex-daily-resize{flex:0 0 7px;cursor:ns-resize;touch-action:none;display:grid;place-items:center}
       #${PANEL_ID} .codex-daily-resize::after{content:"";width:32px;height:2px;border-radius:2px;background:var(--line)}
       #${PANEL_ID} .codex-daily-resize:hover::after,#${PANEL_ID} .codex-daily-resize:focus-visible::after{background:var(--muted)}
@@ -2471,6 +2486,15 @@ codexPlus.extension((ctx) => {
       </div>
       <div class="codex-daily-calendar" role="dialog" aria-label="选择统计周期" hidden></div>
       <div class="codex-daily-scroll-body">
+        <div class="codex-daily-permission" role="status" data-codex-plus-ext="daily-token-usage"></div>
+        <template data-usage-permission-copy data-codex-plus-ext="daily-token-usage">
+          <strong>未获「本机用量历史」权限</strong>
+          <ol>
+            <li>点击 Codex 左侧「Codex++」，进入设置页。</li>
+            <li>在「拓展权限」开启「本机用量历史」。</li>
+            <li>返回用量簿，等待自动刷新。</li>
+          </ol>
+        </template>
         <div class="codex-daily-summary">
           <div class="codex-daily-total-block">
             <div class="codex-daily-total-heading"><span class="codex-daily-total-label">累计 Token</span><button class="codex-daily-icon codex-daily-number-format" type="button" data-action="toggle-number-format" aria-label="缩写 Token 数值" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h16m-16 6h16M10 3 8 21M16 3l-2 18"/></svg></button></div>
@@ -2492,7 +2516,7 @@ codexPlus.extension((ctx) => {
           <div class="codex-daily-section-head">范围趋势<div class="codex-daily-trend-switch" role="group" aria-label="趋势指标"><button type="button" data-trend-metric="tokens">Token</button><button type="button" data-trend-metric="cost">费用</button></div></div>
           <div class="codex-daily-trend-peak"></div><div class="codex-daily-trend-plot"><svg class="codex-daily-trend-svg" viewBox="0 0 ${TREND_WIDTH} 82" preserveAspectRatio="none" role="img" aria-label="范围趋势"></svg><div class="codex-daily-trend-labels"></div></div><div class="codex-daily-trend-tooltip" role="tooltip" hidden><div class="codex-daily-trend-tooltip-time"></div><div class="codex-daily-trend-tooltip-row"><span>Token</span><strong data-trend-tokens></strong></div><div class="codex-daily-trend-tooltip-row"><span>估算金额</span><strong data-trend-cost></strong></div></div>
         </div>
-        <details class="codex-daily-section codex-daily-models" open><summary class="codex-daily-section-head">按 Model 分布<span class="codex-daily-section-meta" data-field="modelMeta"></span><span class="codex-daily-model-actions"><button type="button" data-action="expand-models" title="展开全部模型" aria-label="展开全部模型"><svg viewBox="0 0 24 24"><path d="m7 15 5 5 5-5m-10-6 5-5 5 5"/></svg></button><button type="button" data-action="collapse-models" title="折叠全部模型" aria-label="折叠全部模型"><svg viewBox="0 0 24 24"><path d="m7 20 5-5 5 5m-10-16 5 5 5-5"/></svg></button></span></summary><div class="codex-daily-model-list"></div></details>
+        <details class="codex-daily-section codex-daily-models" open><summary class="codex-daily-section-head"><span data-field="distributionTitle"></span><span class="codex-daily-model-actions"><button type="button" data-action="toggle-distribution" aria-label="按供应商分布"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4"/></svg></button></span><span class="codex-daily-section-meta" data-field="modelMeta"></span><span class="codex-daily-model-actions"><button type="button" data-action="expand-models" title="展开全部" aria-label="展开全部"><svg viewBox="0 0 24 24"><path d="m7 15 5 5 5-5m-10-6 5-5 5 5"/></svg></button><button type="button" data-action="collapse-models" title="折叠全部" aria-label="折叠全部"><svg viewBox="0 0 24 24"><path d="m7 20 5-5 5 5m-10-16 5 5 5-5"/></svg></button></span></summary><div class="codex-daily-model-list"></div></details>
         <details class="codex-daily-section codex-daily-tools">
           <summary class="codex-daily-section-head">工具调用<span class="codex-daily-section-meta" data-field="toolMeta"></span></summary>
           <div class="codex-daily-activity-categories" role="group" aria-label="工具类别">
@@ -2829,6 +2853,14 @@ codexPlus.extension((ctx) => {
     const key = selectionKey(value);
     const snapshot = snapshots.get(key) || (shownPrimary?.key === key ? shownPrimary.snapshot : null);
     const failure = failures.get(`history:${key}`);
+    const permission = panel.querySelector(".codex-daily-permission");
+    if (failure?.permissionBlocked) {
+      if (!permission.hasChildNodes()) {
+        permission.replaceChildren(panel.querySelector("[data-usage-permission-copy]").content.cloneNode(true));
+      }
+    } else if (permission.hasChildNodes()) {
+      permission.replaceChildren();
+    }
     const node = panel.querySelector(".codex-daily-status");
     const updated = panel.querySelector(".codex-daily-updated");
     let message;
@@ -2877,7 +2909,9 @@ codexPlus.extension((ctx) => {
 
   function trendPoints(days, trend, range, data) {
     if (!days.length && !trend && !data) return [];
-    if (selectedPeriod === "day" && trend && Number.isFinite(trend.intervalMs) && trend.intervalMs > 0) {
+    if (selectedPeriod === "day") {
+      if (!trend || trend.precision === "day" || !Number.isFinite(trend.intervalMs) ||
+          trend.intervalMs <= 0 || trend.intervalMs >= range.endAt - range.startAt) return [];
       const elapsedEnd = Math.min(Date.now(), range.endAt);
       const step = Math.max(30 * 60000, trend.intervalMs,
         Math.ceil((range.endAt - range.startAt) / TREND_POINT_LIMIT));
@@ -2997,9 +3031,12 @@ codexPlus.extension((ctx) => {
     trendHover = null;
     const points = trendPoints(days, trend, range, data);
     if (!points.length) {
-      svg.innerHTML = "";
-      labels.innerHTML = "";
-      peak.textContent = "";
+      svg.replaceChildren();
+      labels.replaceChildren();
+      peak.textContent = selectedPeriod === "day" && data?.available
+        ? trend?.precision === "day" || data.precision === "day" || !data.indexed
+          ? "仅有整日汇总" : "分时数据尚未就绪"
+        : "";
       return;
     }
     const priceStale = !pricesCurrent || !["week", "month"].includes(selectedPeriod) && !!trend?.priceStale;
@@ -3194,8 +3231,7 @@ codexPlus.extension((ctx) => {
     return `<span>${tokenNumberMarkup(text)}${badge}</span>`;
   }
 
-  function modelProviderRows(model, priceReady) {
-    const parts = [...model.providers.values()];
+  function distributionDetails(parts, priceReady) {
     return ["main", "subagent", "unknown"].map(role => {
       const rows = parts.filter(part => part.role === role).sort((a, b) =>
         trendMetric === "cost" ? b.cost - a.cost : b.total - a.total);
@@ -3206,21 +3242,54 @@ codexPlus.extension((ctx) => {
         ? '<circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M12 12v3M6 9v1a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9"/>'
         : '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/>';
       return `<div class="codex-daily-model-role" data-role="${role}"><div class="codex-daily-model-role-head"><span class="codex-daily-model-role-label"><svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>${role === "subagent" ? "子智能体" : role === "main" ? "主会话" : "未知会话类型"}</span>${modelUsageMarkup(total, cost, rows.some(part => part.unpriced), rows.some(part => part.pricedAny), priceReady)}</div>${rows.map(part =>
-        `<div class="codex-daily-model-part"><span>${escapeHtml(part.provider)}${part.inferred ? "（含推断数据）" : ""}</span>${modelUsageMarkup(part.total, part.cost, part.unpriced, part.pricedAny, priceReady)}</div>`).join("")}</div>`;
+        `<div class="codex-daily-model-part"><span>${escapeHtml(part.label)}${part.inferred ? "（含推断数据）" : ""}</span>${modelUsageMarkup(part.total, part.cost, part.unpriced, part.pricedAny, priceReady)}</div>`).join("")}</div>`;
     }).join("");
+  }
+
+  function distributionGroups(models) {
+    if (!bySupplier) return models.map(model => ({ key: model.model, label: model.model,
+      total: model.input + model.output, cost: model.cost, unpriced: model.unpriced, pricedAny: model.pricedAny,
+      parts: Array.from(model.providers.values(), part => ({ ...part, label: part.provider })) }));
+    const suppliers = new Map();
+    for (const model of models) for (const part of model.providers.values()) {
+      const key = JSON.stringify(part.providerKey);
+      let supplier = suppliers.get(key);
+      if (!supplier) {
+        supplier = { key, label: part.provider, total: 0, cost: 0, unpriced: false, pricedAny: false, parts: [] };
+        suppliers.set(key, supplier);
+      }
+      supplier.total += part.total;
+      supplier.cost += part.cost;
+      supplier.unpriced ||= part.unpriced;
+      supplier.pricedAny ||= part.pricedAny;
+      supplier.parts.push({ ...part, label: model.model });
+    }
+    return [...suppliers.values()].sort((a, b) =>
+      (trendMetric === "cost" ? b.cost - a.cost : b.total - a.total) || a.label.localeCompare(b.label));
   }
 
   function renderModels(data, priceReady) {
     const list = panel.querySelector(".codex-daily-model-list");
-    const openedModels = new Set([...list.querySelectorAll("details[open]")].map(node => node.dataset.model));
-    panel.querySelector('[data-field="modelMeta"]').textContent = data.models.length
-      ? data.breakdownTruncated ? "部分分类已合并" : `${data.models.length} 个模型` : "";
-    list.innerHTML = data.models.map(model => {
-      return `<details class="codex-daily-model" data-model="${escapeHtml(model.model)}"${openedModels.has(model.model) ? " open" : ""}>
-        <summary><span class="codex-daily-model-name">${escapeHtml(model.model)}</span><span class="codex-daily-model-total">${modelUsageMarkup(model.input + model.output, model.cost, model.unpriced, model.pricedAny, priceReady)}</span></summary>
-        <div class="codex-daily-model-parts">${openedModels.has(model.model) ? modelProviderRows(model, priceReady) : ""}</div>
-      </details><div class="codex-daily-model-bar" aria-hidden="true"><i style="width:${Math.min(100, 100 * (trendMetric === "cost" ? priceReady ? model.cost : 0 : model.input + model.output) / Math.max(Number.EPSILON, trendMetric === "cost" ? data.cost : data.input + data.output))}%"></i></div>`;
-    }).join("") || '<div class="codex-daily-execution-empty">暂无模型记录</div>';
+    const mode = bySupplier ? "supplier" : "model";
+    const label = bySupplier ? "供应商" : "模型";
+    const openedGroups = new Set(list.dataset.mode === mode ?
+      [...list.querySelectorAll("details[open]")].map(node => node.dataset.model) : []);
+    list.dataset.mode = mode;
+    const groups = distributionGroups(data?.models || []);
+    visibleDistribution = new Map(groups.map(group => [group.key, group.parts]));
+    const toggle = panel.querySelector('[data-action="toggle-distribution"]');
+    toggle.title = bySupplier ? "切换为按模型分布" : "切换为按供应商分布";
+    toggle.setAttribute("aria-pressed", String(bySupplier));
+    panel.querySelector('[data-field="distributionTitle"]').textContent = `按${label}分布`;
+    panel.querySelector('[data-field="modelMeta"]').textContent = groups.length
+      ? data.breakdownTruncated ? "部分分类已合并" : `${groups.length} 个${label}` : "";
+    list.innerHTML = groups.map(group => {
+      const open = openedGroups.has(group.key);
+      return `<details class="codex-daily-model" data-model="${escapeHtml(group.key)}"${open ? " open" : ""}>
+        <summary><span class="codex-daily-model-name">${escapeHtml(group.label)}</span><span class="codex-daily-model-total">${modelUsageMarkup(group.total, group.cost, group.unpriced, group.pricedAny, priceReady)}</span></summary>
+        <div class="codex-daily-model-parts">${open ? distributionDetails(group.parts, priceReady) : ""}</div>
+      </details><div class="codex-daily-model-bar" aria-hidden="true"><i style="width:${Math.min(100, 100 * (trendMetric === "cost" ? priceReady ? group.cost : 0 : group.total) / Math.max(Number.EPSILON, trendMetric === "cost" ? data.cost : data.input + data.output))}%"></i></div>`;
+    }).join("") || (data ? `<div class="codex-daily-execution-empty">暂无${label}记录</div>` : "");
   }
 
   function renderSnapshot(refreshPrices = true) {
@@ -3277,8 +3346,7 @@ codexPlus.extension((ctx) => {
       for (const model of data.models) if (!model.isOther) rememberPriceModel(model.model);
     } else {
       renderTrend([]);
-      panel.querySelector(".codex-daily-model-list").innerHTML = "";
-      panel.querySelector('[data-field="modelMeta"]').textContent = "";
+      renderModels(null, false);
       panel.querySelector('[data-field="subagentTotal"]').textContent = "—";
       panel.querySelector(".codex-daily-subagent-content").innerHTML = "";
     }
@@ -4111,9 +4179,9 @@ codexPlus.extension((ctx) => {
       if (!item.open || !item.matches(".codex-daily-model")) return;
       const parts = item.querySelector(".codex-daily-model-parts");
       if (parts.childElementCount) return;
-      const snapshot = snapshots.get(selectionKey(selection()));
-      const model = snapshot?.data.models.find(model => model.model === item.dataset.model);
-      if (model) parts.innerHTML = modelProviderRows(model, snapshot.priceRevision === priceRevision);
+      const rows = visibleDistribution.get(item.dataset.model);
+      const snapshot = snapshots.get(selectionKey(selection())) || shownPrimary?.snapshot;
+      if (rows) parts.innerHTML = distributionDetails(rows, snapshot?.priceRevision === priceRevision);
     }, true);
     panel.addEventListener("mouseenter", () => {
       if (closeTimer) window.clearTimeout(closeTimer);
@@ -4213,6 +4281,14 @@ codexPlus.extension((ctx) => {
         return;
       }
       switch (target.dataset.action) {
+        case "toggle-distribution": {
+          event.preventDefault();
+          bySupplier = !bySupplier;
+          writeSetting(DISTRIBUTION_STORAGE_KEY, bySupplier ? "supplier" : "model");
+          const snapshot = snapshots.get(selectionKey(selection())) || shownPrimary?.snapshot;
+          renderModels(snapshot?.data.available ? snapshot.data : null, snapshot?.priceRevision === priceRevision);
+          return;
+        }
         case "toggle-number-format":
           compactNumbers = !compactNumbers;
           writeSetting(NUMBER_STORAGE_KEY, compactNumbers ? "compact" : "exact");
@@ -4506,7 +4582,6 @@ codexPlus.extension((ctx) => {
     pollTimer = window.setTimeout(poll, POLL_MS);
     if (selectionTimer !== null) return;
     const today = { ...localDayBounds(Date.now()), scope: "all", sessionId: "" };
-    void loadHistory(today, false, false);
     const nextSession = scopeSession();
     if (sessionScope === "current" &&
         (nextSession.id !== currentSession.id || nextSession.hostKnown !== currentSession.hostKnown ||
@@ -4523,11 +4598,7 @@ codexPlus.extension((ctx) => {
     }
     if (opened && selectionDetailsTimer === null) {
       const value = selection();
-      const key = selectionKey(value);
-      const current = snapshots.get(key);
-      if (key !== selectionKey(today) || !value.calendarDays) {
-        void loadHistory(value, false, !value.calendarDays && !!current);
-      }
+      void loadHistory(value, false, !value.calendarDays);
       if (toolsOpen) {
         // 搜索列表只在详情版本过期时刷新；统计仍使用未筛选结果。
         const unfiltered = executionStateFor(value, toolKind, "");
@@ -4539,6 +4610,7 @@ codexPlus.extension((ctx) => {
         }
       }
     }
+    if (!opened || selectionKey(selection()) !== selectionKey(today)) void loadHistory(today, false, false);
     preloadRecentSummary();
     void preloadMainViews();
   }
