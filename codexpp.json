@@ -1,7 +1,7 @@
 {
   "id": "daily-token-usage",
   "name": "用量簿 · Usage Ledger",
-  "version": "2.1.60",
+  "version": "2.1.61",
   "icon": "assets/usage-ledger-icon.png",
   "preview": "assets/market-cover-panel.png",
   "screenshots": [

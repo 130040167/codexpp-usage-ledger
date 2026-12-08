@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex Daily Token Usage
 // @namespace    codex-plus-plus
-// @version      2.1.60
+// @version      2.1.61
 // @description  使用 Codex++ 快照展示用量与工具执行。
 // @match        app://-/*
 // @run-at       document-start
@@ -10,13 +10,13 @@
 codexPlus.extension((ctx) => {
   "use strict";
 
-  const VERSION = "2.1.60";
+  const VERSION = "2.1.61";
   const BUILD_ID = VERSION;
   const API_KEY = "__codexDailyTokenUsage";
   const ROOT_ID = "codex-daily-token-usage";
   const PANEL_ID = "codex-daily-token-usage-panel";
   const STYLE_ID = "codex-daily-token-usage-style";
-  const WINDOW_MENU = '[data-app-shell-application-menu-header] > div > [role="menubar"]';
+  const WINDOW_MENU = ':is([data-app-shell-application-menu-header], [data-app-shell-frame][data-app-shell-application-menu-bar="true"]) > div > [role="menubar"]';
   const PRICE_STORAGE_KEY = "__codexDailyTokenUsageModelPricesV1";
   const THEME_STORAGE_KEY = "__codexDailyTokenUsageTheme";
   const NUMBER_STORAGE_KEY = "__codexDailyTokenUsageNumberMode";
@@ -25,6 +25,7 @@ codexPlus.extension((ctx) => {
   const PRICE_FIELDS = ["input", "cachedInput", "output"];
   const UNKNOWN_MODEL = "Unknown";
   const COMMITTED_SOURCE = "persistent-local-rollout";
+  const HISTORY_ROUTE = "/usage/history";
   const POLL_MS = 5000;
   const VIEW_PRELOAD_MS = 30000;
   const CLOSED_RANGE_PRELOAD_MS = 120000;
@@ -53,6 +54,7 @@ codexPlus.extension((ctx) => {
   const TOOL_SEARCH_NAMES = Object.freeze({
     exec_command: "运行命令 执行命令 终端命令",
     view_image: "查看图片 查看图像 图片预览",
+    imagegen: "生成图片 生成图像 生图",
     apply_patch: "应用补丁 编辑文件 修改文件",
     write_stdin: "发送输入 写入标准输入",
     shell_command: "运行命令 执行命令 Shell命令",
@@ -483,7 +485,7 @@ codexPlus.extension((ctx) => {
     const today = localDayBounds(Date.now());
     const value = { startAt: addDays(today.startAt, -59), endAt: today.endAt, scope: "all", sessionId: "" };
     if (recentSummary?.value.endAt === value.endAt && Date.now() - recentSummary.updatedAt < VIEW_PRELOAD_MS) return;
-    recentSummaryWork = request("/usage/history", queryFor(value, false), "history:recent-summary").then(response => {
+    recentSummaryWork = request(HISTORY_ROUTE, queryFor(value, false), "history:recent-summary").then(response => {
       if (response?.rangeApplied === true && Array.isArray(response.days)) {
         if (recentSummary?.value.endAt === value.endAt &&
             recentSummary.response.classificationRevision?.[0] != null && waitingForEvidence(response)) return;
@@ -558,33 +560,41 @@ codexPlus.extension((ctx) => {
       cancel(null);
     };
     let timeout;
-    const history = route === "/usage/history";
+    const history = route === HISTORY_ROUTE;
     const deadlines = history ? [] : [new Promise((_, reject) => {
       timeout = window.setTimeout(() => reject(new Error("读取超时")), REQUEST_TIMEOUT_MS);
     })];
-    const transport = Promise.resolve().then(() => task.cancelled ? null :
-      window.codexPlus.call(route, query, history ? undefined : { timeout: REQUEST_TIMEOUT_MS }));
+    const transport = Promise.resolve().then(() => task.cancelled ? null : history
+      ? ctx.call(route, { ...query, tokenSnapshot: true })
+      : window.codexPlus.call(route, query, { timeout: REQUEST_TIMEOUT_MS }));
     task.promise = Promise.race([transport, cancelled, ...deadlines]).then(response => {
       if (destroyed || task.cancelled || inFlight.get(key) !== task) return null;
-      if (history && response?.status === "unavailable" && response.enabled === false) {
-        throw Object.assign(new Error("无法读取本机用量历史"), { code: "usage-history-disabled" });
+      if (response?.status === "unavailable" && response.enabled === false) {
+        if (route === "/usage/execution-detail" && response.permission === "execution-detail") {
+          throw Object.assign(new Error("在 Codex++「设置 → 拓展权限」开启「工具调用原文与图片」，再展开此记录。"),
+            { code: "execution-detail-disabled" });
+        }
+        if (history || route === "/usage/executions" ||
+            route === "/usage/execution-detail" && (response.permission == null || response.permission === "history")) {
+          throw Object.assign(new Error(history ? "无法读取本机用量历史" :
+            "在 Codex++「设置 → 拓展权限」开启「本机用量历史」，再返回用量簿。"),
+          { code: "usage-history-disabled" });
+        }
       }
       if (!response || ["unavailable", "not-ready", "error", "failed"].includes(response.status)) {
         throw new Error(response?.enabled === false ? "宿主用量索引未启用" :
           response?.scan?.storageError ? "宿主索引存储受限" : "宿主索引尚未就绪");
       }
-      if (route === "/usage/history" &&
-          response.source !== COMMITTED_SOURCE && response.source !== "structured-local-rollout" &&
+      if (history && response.source !== COMMITTED_SOURCE &&
           !(response.status === "partial" && !response.source && response.scan?.processing)) {
-        if (response.scan?.processing) throw new Error("正在准备宿主用量快照");
-        throw new Error("宿主返回了无法识别的用量数据");
+        throw new Error("当前 Codex++ 尚不支持新版用量快照，请等待宿主更新");
       }
       failures.delete(key);
       return response;
     }).catch(error => {
       if (!destroyed && !task.cancelled && inFlight.get(key) === task) {
         const count = (failures.get(key)?.count || 0) + 1;
-        const permissionBlocked = error.code === "usage-history-disabled";
+        const permissionBlocked = error.code === "usage-history-disabled" || error.code === "execution-detail-disabled";
         remember(failures, key, {
           count,
           retryAt: Date.now() + (permissionBlocked ? POLL_MS : BACKOFF_MS[Math.min(count - 1, BACKOFF_MS.length - 1)]),
@@ -718,19 +728,10 @@ codexPlus.extension((ctx) => {
     const lastUTC = Date.UTC(last.getFullYear(), last.getMonth(), last.getDate());
     const expectedDays = Math.round((lastUTC - firstUTC) / 86400000) + 1;
     uncertain ||= coveredDays !== expectedDays;
-    if (response.source === "structured-local-rollout" && !response.coverage?.days) {
-      const retentionDays = response.scan?.retentionDays;
-      const retentionStart = Number.isInteger(retentionDays) && retentionDays > 0 ?
-        addDays(localDayBounds(Date.now()).startAt, 1 - retentionDays) : Infinity;
-      uncertain = response.complete !== true || response.scan?.ready !== true ||
-        response.scan?.processing === true || response.scan?.pendingFiles !== 0 ||
-        value.startAt < retentionStart;
-    }
     const scopePrecision = value.sessionId ? response.scopedUsage?.coverage?.precision : null;
     const selectedPrecision = scopePrecision ?? response.coverage?.precision;
     const precision = selectedPrecision === "day" ? "day" :
-      selectedPrecision === "exact" || selectedPrecision == null &&
-        response.source === "structured-local-rollout" && response.rangeApplied === true ? "exact" : "unknown";
+      selectedPrecision === "exact" ? "exact" : "unknown";
     uncertain ||= wholeDaysOnly;
     const available = (precision === "exact" || dayAligned || wholeDaysOnly) && (rows.length > 0 || !uncertain);
     const trend = value.sessionId ? response.scopedUsage?.trend : response.trend;
@@ -1063,15 +1064,24 @@ codexPlus.extension((ctx) => {
     const requestKey = `history:${key}`;
     let cancelled = false;
     const work = (async () => {
-      const response = await request("/usage/history", queryFor(value, includeTrend), requestKey, force);
+      let response = await request(HISTORY_ROUTE, queryFor(value, includeTrend), requestKey, force);
+      if (includeTrend && response && !response.source && !snapshots.has(key) && !destroyed && !cancelled) {
+        // The committed summary can be available before the detailed trend reader warms up.
+        response = await request(HISTORY_ROUTE, queryFor(value, false), requestKey, force);
+      }
       if (!response || destroyed || cancelled) {
         if (opened && selectionKey(selection()) === key) renderStatus();
         return null;
       }
       try {
         const preparing = !response.source;
+        const trend = value.sessionId ? response.scopedUsage?.trend : response.trend;
+        const precision = (value.sessionId ? response.scopedUsage?.coverage?.precision : null) ??
+          response.coverage?.precision;
+        const waitingForTodayTrend = includeTrend && value.startAt === localDayBounds(Date.now()).startAt &&
+          precision !== "day" && trend?.precision !== "day" && !trend?.buckets?.length;
         if (opened && !document.hidden && selectionKey(selection()) === key && (includeTrend || value.calendarDays)) {
-          if (preparing || response.archiveRecovery?.status === "pending") {
+          if (preparing || waitingForTodayTrend || response.archiveRecovery?.status === "pending") {
             archiveRefreshUntil ||= Date.now() + 20000;
             if (archiveRefreshTimer === null && Date.now() < archiveRefreshUntil) {
               archiveRefreshTimer = window.setTimeout(() => {
@@ -1138,7 +1148,7 @@ codexPlus.extension((ctx) => {
             !(selected.trend && previous.data.trend?.priceStale)) {
           previous.updatedAt = Date.now();
           previous.scanIssues = scanIssues;
-          if (includeTrend) previous.trendReadAt = previous.updatedAt;
+          if (includeTrend && selected.trend) previous.trendReadAt = previous.updatedAt;
           rememberSnapshot(key, previous);
           updateSnapshotPrice(key, previous);
           if (opened && selectionKey(selection()) === key) {
@@ -1165,7 +1175,7 @@ codexPlus.extension((ctx) => {
         }
         const snapshot = {
           data: parsed.data, source: parsed.rows ? { ...selected, rows: parsed.rows, trend: parsed.trend } : null, value,
-          updatedAt: Date.now(), trendReadAt: includeTrend ? Date.now() : previous?.trendReadAt || 0,
+          updatedAt: Date.now(), trendReadAt: includeTrend && selected.trend ? Date.now() : previous?.trendReadAt || 0,
           revision, statusKey, weight: parsed.weight,
           priceRevision: initialPriceRevision, priceWork: null,
           complete, countStatus, classificationStatus, historicalEvidenceReady, legacyCapturedAt: response.legacyCapturedAt,
@@ -1235,7 +1245,10 @@ codexPlus.extension((ctx) => {
         return;
       }
       const cached = snapshots.has(key);
-      await loadHistory(value, false, cached && !value.calendarDays);
+      const today = localDayBounds(Date.now());
+      const todayTrend = selectedPeriod === "day" && value.startAt === today.startAt;
+      const includeTrend = !value.calendarDays && (cached || todayTrend);
+      await loadHistory(value, false, includeTrend);
       if (selectionTimer !== timer) return;
       selectionTimer = null;
       if (destroyed || document.hidden || !opened || selectionKey(selection()) !== key) return;
@@ -1243,7 +1256,7 @@ codexPlus.extension((ctx) => {
       selectionDetailsTimer = window.setTimeout(() => {
         selectionDetailsTimer = null;
         if (destroyed || document.hidden || !opened || selectionKey(selection()) !== key) return;
-        if (!cached && !value.calendarDays) void loadHistory(value);
+        if (!includeTrend && !value.calendarDays) void loadHistory(value);
         void preloadExecutions(value);
         void preloadMainViews();
       }, SELECTION_DELAY_MS);
@@ -1327,7 +1340,7 @@ codexPlus.extension((ctx) => {
     if (Date.now() - providerRankingAt < 300000) return Promise.resolve();
     if (providerRankingWork) return providerRankingWork;
     providerRankingWork = (async () => {
-      const response = await request("/usage/history", {
+      const response = await request(HISTORY_ROUTE, {
         period: "all", includeActivity: false, includeSessionCursors: false,
         includeFingerprints: false, includeSessionMetadata: false,
       }, "provider-ranking");
@@ -1496,19 +1509,24 @@ codexPlus.extension((ctx) => {
       const timeout = new Promise((_, reject) => {
         timer = window.setTimeout(() => reject(new Error("图片读取超时，请收起后重试")), REQUEST_TIMEOUT_MS);
       });
-      const runtime = await Promise.race([imageRuntime(), timeout, cancelled]);
-      if (!current()) return;
-      const data = await Promise.race([runtime.files.readBinary({ path, hostId: "local",
-        conversationId: record.sessionId, maxBytes: 16 * 1024 * 1024 }), timeout, cancelled]);
-      if (!current()) return;
-      if (!data.contentsBase64) throw new Error(data.tooLarge ? "图片超过 16 MiB 预览限制" : "原图片不存在或无法读取");
-      const mime = data.mimeType || ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
-        webp: "image/webp", gif: "image/gif", avif: "image/avif", svg: "image/svg+xml" })[path.split(".").pop().toLowerCase()];
-      if (!mime?.startsWith("image/")) throw new Error("文件不是可预览的图片格式");
+      let src = value.imageSrc;
+      let runtime;
+      if (path) {
+        runtime = await Promise.race([imageRuntime(), timeout, cancelled]);
+        if (!current()) return;
+        const data = await Promise.race([runtime.files.readBinary({ path, hostId: "local",
+          conversationId: record.sessionId, maxBytes: 16 * 1024 * 1024 }), timeout, cancelled]);
+        if (!current()) return;
+        if (!data.contentsBase64) throw new Error(data.tooLarge ? "图片超过 16 MiB 预览限制" : "原图片不存在或无法读取");
+        const mime = data.mimeType || ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+          webp: "image/webp", gif: "image/gif", avif: "image/avif", svg: "image/svg+xml" })[path.split(".").pop().toLowerCase()];
+        if (!mime?.startsWith("image/")) throw new Error("文件不是可预览的图片格式");
+        src = `data:${mime};base64,${data.contentsBase64}`;
+      }
       const image = new Image();
-      image.alt = path.split(/[\\/]/).pop();
+      image.alt = path ? path.split(/[\\/]/).pop() : "生成的图片";
       image.decoding = "async";
-      image.src = `data:${mime};base64,${data.contentsBase64}`;
+      image.src = src;
       await Promise.race([image.decode(), timeout, cancelled]);
       if (!current()) return;
       const button = document.createElement("button");
@@ -1517,9 +1535,11 @@ codexPlus.extension((ctx) => {
       button.title = "在原生图像查看器中查看";
       button.setAttribute("aria-label", `查看图片 ${image.alt}`);
       button.append(image);
-      button.addEventListener("click", event => {
+      button.addEventListener("click", async event => {
         event.stopPropagation();
         try {
+          runtime ??= await imageRuntime();
+          if (!current()) return;
           const anchor = document.querySelector("main");
           let fiber = anchor?.[Object.keys(anchor).find(key => key.startsWith("__reactFiber$"))];
           let intl;
@@ -1557,6 +1577,7 @@ codexPlus.extension((ctx) => {
           for (const [context, value] of contexts) content = runtime.react.createElement(context.Provider, { value }, content);
           root.render(content);
         } catch (error) {
+          if (!current()) return;
           nativeImageDialog?.();
           container.replaceChildren(document.createTextNode(`图片查看失败：${error.message}`));
         }
@@ -1665,10 +1686,13 @@ codexPlus.extension((ctx) => {
     if (!current() || !result) return null;
     if (!Array.isArray(result.items) || !Number.isInteger(result.revision) ||
         !result.items.some(item => sameExecution(item, record))) return { status: "not_found" };
+    const revalidationKey = `detail-revalidate:${key}:${result.revision}`;
     const response = await request("/usage/execution-detail", {
       sessionId: record.sessionId, id: record.id, revision: result.revision,
-    }, `detail-revalidate:${key}:${result.revision}`, true);
+    }, revalidationKey, true);
     if (!current()) return null;
+    const failure = failures.get(revalidationKey);
+    if (failure) remember(failures, `detail:${key}`, failure, 64);
     if (response && response.revision != null && response.revision !== result.revision) {
       return { status: "stale" };
     }
@@ -1726,6 +1750,8 @@ codexPlus.extension((ctx) => {
       const rowBottom = rowTop + EXECUTION_ROW_HEIGHT +
         (index === expandedIndex ? EXECUTION_DETAIL_HEIGHT : 0);
       if (rowBottom <= top || rowTop >= bottom || executionDetailExpired(item)) return false;
+      // Imagegen details include the full image; request them only when expanded.
+      if (/(?:^|\.)imagegen$/.test(item.name)) return false;
       if (item.preview && typeof item.durationMs === "number") return false;
       const metadata = cachedExecutionMetadata(item);
       if (metadata?.status === "ok") return false;
@@ -1844,16 +1870,26 @@ codexPlus.extension((ctx) => {
     details.delete(key);
     if (executionDetailExpired(record)) return null;
     const normalized = { partial, durationMs: value?.durationMs, preview: executionPreview(value?.input) };
-    if (String(record.name).split(".").pop() === "view_image") {
+    const tool = String(record.name).split(".").pop();
+    let output = value?.output;
+    if (tool === "view_image") {
       let input = value?.input;
       if (typeof input === "string") {
         try { input = JSON.parse(input); } catch { input = null; }
       }
       if (typeof input?.path === "string") normalized.imagePath = input.path;
+    } else if (tool === "imagegen") {
+      // The detail response wraps the matched call's output blocks in an array of results.
+      const parts = [].concat(output ?? []).flat()
+        .flatMap(part => Array.isArray(part?.content) ? part.content : [part]);
+      normalized.imageSrc = parts.find(part => part?.type === "input_image" &&
+        typeof part.image_url === "string" && /^data:image\/(?:png|jpeg|webp|gif|avif);base64,/i.test(part.image_url))?.image_url;
+      output = parts.filter(part => part?.type !== "input_image")
+        .map(part => part?.type === "input_text" ? part.text : part);
     }
-    let size = 0;
+    let size = normalized.imageSrc?.length ?? 0;
     for (const field of ["paths", "input", "changes", "metadata", "output"]) {
-      const text = detailText(value?.[field]);
+      const text = detailText(field === "output" ? output : value?.[field]);
       normalized[field] = text;
       size += text.length;
     }
@@ -1894,7 +1930,8 @@ codexPlus.extension((ctx) => {
         if (destroyed || executionState !== state || executionExpanded !== key || state.revision !== revision) return;
         if (response && !["stale", "not_found"].includes(response.status)) {
           putDetail(record, response.detail || {}, origin, response.status === "partial", response.revision);
-        } else {
+        } else if (!failures.get(`detail:${key}`)?.permissionBlocked &&
+            !failures.get(`detail:${key}`)?.unsupported) {
           remember(failures, `detail:${key}`, { count: 1, retryAt: Date.now() + POLL_MS,
             message: "工具记录已变化，请稍后重试" }, 64);
         }
@@ -2298,7 +2335,7 @@ codexPlus.extension((ctx) => {
       #${PANEL_ID} [data-token-number]:hover{color:var(--blue)}
       #${PANEL_ID} [data-token-number]:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
       #${PANEL_ID} .codex-daily-section{border-top:1px solid var(--line);padding:12px 0 0;margin:12px 0 0}
-      #${PANEL_ID} .codex-daily-subagents{border-top:0;border-bottom:1px solid var(--line);margin:0;padding:0 0 5px}
+      #${PANEL_ID} .codex-daily-subagents{border-bottom:1px solid var(--line);margin:0;padding:0 0 5px}
       #${PANEL_ID} .codex-daily-subagents>summary{display:flex;align-items:center;justify-content:space-between;padding:6px 0;min-height:26px;color:var(--muted);text-align:left;font-size:12px;font-weight:400}
       #${PANEL_ID} .codex-daily-subagent-label{display:inline-flex;align-items:center;gap:7px}
       #${PANEL_ID} .codex-daily-subagent-label::after{content:"";width:5px;height:5px;border-right:1.4px solid currentColor;border-top:1.4px solid currentColor;transform:rotate(45deg)}
@@ -2640,7 +2677,7 @@ codexPlus.extension((ctx) => {
   }
 
   function positionPanel() {
-    if (!opened || !root.isConnected || document.hidden || window.__codexPlusWindowResumeLayout?.held) return;
+    if (!opened || !root.isConnected || window.__codexPlusWindowResumeLayout?.held) return;
     const width = window.innerWidth;
     const { right, bottom } = root.getBoundingClientRect();
     const panelWidth = Math.min(380, width - 24);
@@ -3714,21 +3751,25 @@ codexPlus.extension((ctx) => {
         const value = cached;
         const failure = failures.get(`detail:${key}`);
         const fields = [["paths", "路径"], ["input", "输入"], ["changes", "文件变更"], ["metadata", "信息"], ["output", "结果"]];
-        const content = value ? fields.filter(([field]) => value[field] || field === "output" && value.imagePath).map(([field, label]) => {
-          if (field === "output" && value.imagePath) return `<div class="codex-daily-detail-field" data-detail-field="output"><div class="codex-daily-detail-header"><span class="codex-daily-execution-detail-label">输出</span></div><div class="codex-daily-image-output" role="status">正在加载图片…</div></div>`;
-          const text = value[field];
+        const hasImage = value?.imagePath || value?.imageSrc;
+        const content = value ? fields.filter(([field]) => value[field] || field === "output" && hasImage).map(([field, label]) => {
+          const preview = field === "output" && hasImage;
+          const text = preview && value.imagePath ? "" : value[field];
           const pages = Math.ceil(text.length / DETAIL_PAGE_SIZE);
-          const page = Math.min(executionDetailPages[field] || 0, pages - 1);
+          const page = Math.min(executionDetailPages[field] || 0, Math.max(0, pages - 1));
           executionDetailPages[field] = page;
           const pager = pages > 1 ? `<div class="codex-daily-detail-pager">
             <button type="button" data-detail-page="-1" aria-label="${label}上一页" title="上一页"${page === 0 ? " disabled" : ""}><svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg></button>
             <label>第 <input type="number" min="1" max="${pages}" value="${page + 1}" aria-label="${label}页码"> / ${pages} 页</label>
             <button type="button" data-detail-page="1" aria-label="${label}下一页" title="下一页"${page === pages - 1 ? " disabled" : ""}><svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></button>
           </div>` : "";
-          return `<div class="codex-daily-detail-field" data-detail-field="${field}"><div class="codex-daily-detail-header"><span class="codex-daily-execution-detail-label">${label}</span>${pager}</div><pre tabindex="0">${escapeHtml(detailPageText(text, page))}</pre></div>`;
+          const image = preview ? '<div class="codex-daily-image-output" role="status">正在加载图片…</div>' : "";
+          return `<div class="codex-daily-detail-field" data-detail-field="${field}"><div class="codex-daily-detail-header"><span class="codex-daily-execution-detail-label">${preview ? "输出" : label}</span>${pager}</div>${image}${text ? `<pre tabindex="0">${escapeHtml(detailPageText(text, page))}</pre>` : ""}</div>`;
         }).join("") : "";
         const partial = value?.partial ? '<div class="codex-daily-execution-detail-label">部分详情不可用</div>' : "";
         detail = `<div class="codex-daily-execution-detail">${partial}${content || (executionDetailExpired(record) ? "详情已超过保留期" : value ? "原会话暂无可展示的详情" :
+          failure?.permissionBlocked ? `<p role="status">${escapeHtml(failure.message)}</p>` :
+          failure?.unsupported ? "当前 Codex++ 不支持工具详情，请更新后再试。" :
           failure ? `详情读取失败：${escapeHtml(failure.message)}` : "正在读取详情…")}</div>`;
       }
       return `<div class="codex-daily-execution-row${expanded ? " is-expanded" : ""}" role="listitem" data-execution-key="${escapeHtml(key)}" style="top:${top}px;height:${EXECUTION_ROW_HEIGHT + (expanded ? detailHeight : 0)}px">${button}${detail}</div>`;
@@ -4650,7 +4691,11 @@ codexPlus.extension((ctx) => {
         }
       }
     }
-    if (!opened || selectionKey(selection()) !== selectionKey(today)) void loadHistory(today, false, false);
+    if (!opened || selectionKey(selection()) !== selectionKey(today)) {
+      const cached = snapshots.get(selectionKey(today));
+      const warmTrend = !opened && Date.now() - (cached?.trendReadAt || 0) >= VIEW_PRELOAD_MS;
+      void loadHistory(today, false, warmTrend);
+    }
     preloadRecentSummary();
     void preloadMainViews();
   }

@@ -4,7 +4,9 @@
 
 用量簿基于 [Codex++ 脚本市场原来的 Daily Usage 脚本](https://github.com/BigPizzaV3/CodexPlusPlusScriptMarket/blob/main/scripts/codex-daily-token-usage.js)，感谢原作者和社区贡献者。
 
-> **兼容性：完整功能暂需等待 Codex++ 更新。** 持久用量快照、供应商证据和工具历史依赖 Codex++ 宿主接口；旧版宿主不能保证完整展示本文中的功能。宿主进展见 [Codex++ #3306](https://github.com/BigPizzaV3/CodexPlusPlus/issues/3306)。
+> **兼容性：完整功能暂需等待 Codex++ 更新。** 用量簿只读取宿主发布的新版用量快照，不会把旧版结果或尚在索引的数据当作完整记录。宿主进展见 [Codex++ #3306](https://github.com/BigPizzaV3/CodexPlusPlus/issues/3306)。
+
+首次使用：在 Codex++ 打开 **设置 → 拓展权限**，开启 **本机用量历史**，然后返回用量簿。展开工具记录时，如界面提示需要 **工具调用原文与图片**，在同页开启该项。
 
 ![用量簿封面：用量趋势、图片预览与工具调用时间轴](./assets/market-cover-panel.png)
 
@@ -22,7 +24,7 @@
 ## 工具调用
 
 - **分类查看与搜索**：分开看技能、插件与 MCP、普通工具的调用记录和耗时。搜索可匹配工具名称、命名空间和已查看的详情。例如，输入「图片」可找到 `view_image` 调用。
-- **从推理历史预览图片**：展开查看图片的调用。原图仍可读取时，可在详情里直接查看预览，无需离开用量面板。
+- **从推理历史预览图片**：展开 `view_image` 或 `imagegen` 调用。原图仍可读取时，可在详情中直接预览，无需离开用量面板。
 
 ![进阶功能：费用切换、Token 显示单位、自定义单价和工具历史中的图片预览](./usage-ledger-features.png)
 
