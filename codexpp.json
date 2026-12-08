@@ -1,8 +1,14 @@
 {
   "id": "daily-token-usage",
   "name": "用量簿 · Usage Ledger",
-  "version": "2.1.59",
-  "preview": "assets/market-cover.png",
+  "version": "2.1.60",
+  "icon": "assets/usage-ledger-icon.png",
+  "preview": "assets/market-cover-panel.png",
+  "screenshots": [
+    "usage-ledger.png",
+    "usage-ledger-features.png",
+    "usage-ledger-timeline.png"
+  ],
   "description": "查看 Codex 的 Token 用量、估算费用和工具调用；完整功能需等待 Codex++ 宿主更新。",
   "engines": {
     "codexpp": 1

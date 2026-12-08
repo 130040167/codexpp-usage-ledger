@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex Daily Token Usage
 // @namespace    codex-plus-plus
-// @version      2.1.58
+// @version      2.1.60
 // @description  使用 Codex++ 快照展示用量与工具执行。
 // @match        app://-/*
 // @run-at       document-start
@@ -10,8 +10,8 @@
 codexPlus.extension((ctx) => {
   "use strict";
 
-  const VERSION = "2.1.58";
-  const BUILD_ID = "2.1.58-supplier-distribution";
+  const VERSION = "2.1.60";
+  const BUILD_ID = VERSION;
   const API_KEY = "__codexDailyTokenUsage";
   const ROOT_ID = "codex-daily-token-usage";
   const PANEL_ID = "codex-daily-token-usage-panel";
@@ -279,6 +279,9 @@ codexPlus.extension((ctx) => {
   let bySupplier = readSetting(DISTRIBUTION_STORAGE_KEY, "model") === "supplier";
   let visibleDistribution = new Map();
   let priceConfig = readPriceConfig();
+  let catalogPrices = new Map();
+  let catalogPricesAt = 0;
+  let catalogPricesWork = null;
   let providerPrices = null;
   let providerPricesAt = 0;
   let providerPricesWork = null;
@@ -357,7 +360,7 @@ codexPlus.extension((ctx) => {
       }
       const sources = {};
       for (const [name, source] of Object.entries(parsed.sources || {})) {
-        if (typeof source === "string" && (["auto", "default", "custom"].includes(source) ||
+        if (typeof source === "string" && (["auto", "codexpp", "default", "custom"].includes(source) ||
             source.startsWith("provider:") && source.length > 9 && source.length <= 209)) {
           sources[modelName(name)] = source;
         }
@@ -773,6 +776,10 @@ codexPlus.extension((ctx) => {
     if (selection === "custom") {
       const merged = Object.fromEntries(PRICE_FIELDS.map(field => [field, custom[field] ?? preset[field]]));
       return { selection, source: "自定义", price: hasPrice(merged) ? merged : null };
+    }
+    const catalog = catalogPrices.get(key);
+    if (selection === "codexpp" || selection === "auto" && catalog) {
+      return { selection, source: catalog ? "Codex++ 参考价" : "Codex++ 暂无参考价", price: catalog ?? null };
     }
     if (selection === "default" || selection === "auto" && hasPrice(preset)) {
       return { selection, source: "预置", price: hasPrice(preset) ? preset : null };
@@ -1244,6 +1251,37 @@ codexPlus.extension((ctx) => {
     selectionTimer = timer;
   }
 
+  function loadCatalogPrices() {
+    if (Date.now() - catalogPricesAt < (catalogPrices.size ? 300000 : 15000)) return Promise.resolve();
+    if (catalogPricesWork) return catalogPricesWork;
+    catalogPricesWork = (async () => {
+      const response = await request("/model-catalog/public", {}, "catalog-prices");
+      if (!response) return;
+      const next = new Map();
+      for (const [slug, entry] of Object.entries(response.modelMetadata || {})) {
+        const raw = entry?.codex_plus_price;
+        if (raw?.currency !== "USD") continue;
+        const key = modelName(slug.replace(/\[\s*\+?0*[1-9]\d*\s*[km]?\s*\]$/i, ""));
+        if (key === UNKNOWN_MODEL) continue;
+        const price = normalizePrice(raw);
+        if (!hasPrice(price)) continue;
+        // 用量按裸模型名汇总；同名目录条目有不同价时不任取一个报价。
+        if (!next.has(key)) next.set(key, price);
+        else if (PRICE_FIELDS.some(field => next.get(key)?.[field] !== price[field])) next.set(key, null);
+      }
+      for (const [key, price] of next) if (!price) next.delete(key);
+      const changed = next.size !== catalogPrices.size ||
+        [...next].some(([key, price]) => PRICE_FIELDS.some(field => catalogPrices.get(key)?.[field] !== price[field]));
+      catalogPrices = next;
+      catalogPricesAt = Date.now();
+      if (changed) {
+        invalidatePrices();
+        if (opened) renderPrices(false);
+      }
+    })().finally(() => { catalogPricesWork = null; });
+    return catalogPricesWork;
+  }
+
   function loadProviderPrices(force = false) {
     if (!force && providerPrices && Date.now() - providerPricesAt < 300000) return Promise.resolve();
     if (providerPricesWork) return providerPricesWork;
@@ -1311,17 +1349,22 @@ codexPlus.extension((ctx) => {
     return providerRankingWork;
   }
 
-  function refreshProviderPricing(snapshot) {
+  async function refreshProviderPricing(snapshot) {
     if (!opened || document.hidden || inFlight.size >= MAX_IN_FLIGHT - 1) return;
     const showPrices = !panel.querySelector(".codex-daily-price-panel").hidden;
-    const models = showPrices ? priceModels : (snapshot?.data.models || [])
+    const models = showPrices ? [...priceModels] : (snapshot?.data.models || [])
       .filter(model => !model.isOther).map(model => model.model);
+    if (showPrices || models.some(model => model !== UNKNOWN_MODEL &&
+        ["auto", "codexpp"].includes(priceInfo(model).selection))) {
+      await loadCatalogPrices();
+      if (destroyed || !opened || document.hidden) return;
+    }
     let needsDirectory = showPrices;
     let needsRanking = false;
     for (const model of models) {
       if (model === UNKNOWN_MODEL) continue;
-      const source = priceConfig.sources[model] || (hasPrice(priceConfig.models[model]) ? "custom" : "auto");
-      needsRanking ||= source === "auto" && !hasPrice(DEFAULT_MODEL_PRICES[modelPriceId(model)]);
+      const source = priceInfo(model).selection;
+      needsRanking ||= source === "auto" && !catalogPrices.has(model) && !hasPrice(DEFAULT_MODEL_PRICES[modelPriceId(model)]);
       needsDirectory ||= needsRanking || source.startsWith("provider:");
       if (needsRanking) break;
     }
@@ -2447,15 +2490,11 @@ codexPlus.extension((ctx) => {
     root.dataset.dailyBuild = BUILD_ID;
     root.innerHTML = `<button class="codex-daily-trigger" type="button" aria-expanded="false" aria-label="查看今日 Token 用量">
       <svg class="codex-daily-brand" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-        <defs><linearGradient id="codex-daily-brand-trend" x1="12" y1="45" x2="52" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#00b9c5"/><stop offset=".5" stop-color="#3988ff"/><stop offset="1" stop-color="#a56bed"/></linearGradient></defs>
-        <rect x="5" y="9" width="54" height="47" rx="9" stroke="currentColor" opacity=".45"/>
-        <path d="M7 23.5h50" stroke="currentColor" opacity=".25"/>
-        <circle cx="14.5" cy="17.5" r="1.6" fill="#808890"/>
-        <circle cx="21.5" cy="17.5" r="1.6" fill="#00b9c5"/>
-        <circle cx="28.5" cy="17.5" r="1.6" fill="#8b79ed"/>
-        <path d="M12 45C18 45 17 32 24 33S33 44 39 36S45 27 52 28V50H12Z" fill="url(#codex-daily-brand-trend)" opacity=".1"/>
-        <path d="M12 45C18 45 17 32 24 33S33 44 39 36S45 27 52 28" stroke="url(#codex-daily-brand-trend)" stroke-width="2.8" stroke-linecap="round"/>
-        <g fill="var(--bg)" stroke="url(#codex-daily-brand-trend)" stroke-width="1.8"><circle cx="12" cy="45" r="2.4"/><circle cx="24" cy="33" r="2.4"/><circle cx="52" cy="28" r="2.4"/></g>
+        <g stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="15" y="9" width="37" height="46" rx="5"/>
+          <path d="M24 36l7-8 6 4 8-9M24 44h13M12 19h8m-8 12h8m-8 12h8"/>
+        </g>
+        <circle cx="45" cy="23" r="2.6" fill="#168b78"/>
       </svg><span class="codex-daily-label">今日</span><span class="codex-daily-total">—</span>
     </button>`;
     panel = document.createElement("section");
@@ -3773,9 +3812,10 @@ codexPlus.extension((ctx) => {
     list.innerHTML = [...priceModels].sort((a, b) => a.localeCompare(b)).map(model => {
       const info = priceInfo(model);
       const custom = normalizePrice(priceConfig.models[model]);
-      const preset = normalizePrice(DEFAULT_MODEL_PRICES[modelPriceId(model)]);
       const options = [
-        ["auto", "自动"], ["default", "预置"], ["custom", "自定义"],
+        ["auto", "自动"],
+        ["codexpp", "Codex++ 参考价", !catalogPrices.has(model) && info.selection !== "codexpp"],
+        ["default", "预置"], ["custom", "自定义"],
         ...providers.map(provider => [provider, providerQuote(provider, model)]).filter(([, quote]) => quote)
           .map(([provider, quote]) => [`provider:${provider.id}`,
             `${provider.name || provider.id}${quote.currency === "USD" ? "" :
@@ -3784,11 +3824,11 @@ codexPlus.extension((ctx) => {
       if (info.selection.startsWith("provider:") && !options.some(([id]) => id === info.selection)) {
         options.push([info.selection, `${info.selection.slice(9)}（不可用）`]);
       }
-      return `<form class="codex-daily-price-row" data-price-model="${escapeHtml(model)}">
+      return `<form class="codex-daily-price-row" aria-label="${escapeHtml(model)} 价格设置" data-price-model="${escapeHtml(model)}">
         <div class="codex-daily-price-title"><strong title="${escapeHtml(model)}">${escapeHtml(model)}</strong><select name="source" aria-label="${escapeHtml(model)} 价格来源">${options.map(([id, label, disabled]) =>
           `<option value="${escapeHtml(id)}"${id === info.selection ? " selected" : ""}${disabled ? " disabled" : ""}>${escapeHtml(label)}</option>`).join("")}</select></div>
         <div class="codex-daily-price-fields">${[["input", "输入"], ["cachedInput", "缓存输入"], ["output", "输出"]].map(([field, label]) =>
-          `<label>${label}<input type="number" name="${field}" min="0" step="any" value="${custom[field] ?? ""}" placeholder="${preset[field] ?? "未设置"}"></label>`).join("")}</div>
+          `<label>${label}<input type="number" name="${field}" min="0" step="any" value="${custom[field] ?? ""}" placeholder="${info.price?.[field] ?? "未设置"}"></label>`).join("")}</div>
         <div class="codex-daily-price-actions"><button class="codex-daily-command" type="submit">确认</button><button class="codex-daily-command" type="button" data-action="clear-price">清除</button><span class="codex-daily-section-meta">${escapeHtml(info.source)}</span></div>
       </form>`;
     }).join("");
@@ -4744,7 +4784,7 @@ codexPlus.extension((ctx) => {
     __test: {
       aggregate, selectDays, usageValue, modelName, modelPriceId, priceInfo, calculateCost,
       dateKey, dateAt, addDays, localDayBounds, rangeFor, selectionKey, queryFor, scopeSession,
-      request, loadHistory, loadExecutions, loadDetail, loadProviderPrices, loadProviderRanking,
+      request, loadHistory, loadExecutions, loadDetail, loadCatalogPrices, loadProviderPrices, loadProviderRanking,
       putDetail, cachedDetail, formatDuration,
       nearbyActivityMarks,
       queuedExecutionItems: () => queuedExecutionPage?.pageData?.items || [],
