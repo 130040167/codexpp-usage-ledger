@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Codex Daily Token Usage
+// @name         Usage Ledger
 // @namespace    codex-plus-plus
-// @version      2.1.61
+// @version      2.1.65
 // @description  使用 Codex++ 快照展示用量与工具执行。
 // @match        app://-/*
 // @run-at       document-start
@@ -10,8 +10,8 @@
 codexPlus.extension((ctx) => {
   "use strict";
 
-  const VERSION = "2.1.61";
-  const BUILD_ID = VERSION;
+  const VERSION = "2.1.65";
+  const BUILD_ID = `${VERSION}-history`;
   const API_KEY = "__codexDailyTokenUsage";
   const ROOT_ID = "codex-daily-token-usage";
   const PANEL_ID = "codex-daily-token-usage-panel";
@@ -28,12 +28,11 @@ codexPlus.extension((ctx) => {
   const HISTORY_ROUTE = "/usage/history";
   const POLL_MS = 5000;
   const VIEW_PRELOAD_MS = 30000;
-  const CLOSED_RANGE_PRELOAD_MS = 120000;
   const TREND_WIDTH = 300;
   const TREND_LEFT = 4;
   const TREND_SPAN = TREND_WIDTH - 2 * TREND_LEFT;
   const REQUEST_TIMEOUT_MS = 10000;
-  const SELECTION_DELAY_MS = 100;
+  const SELECTION_DELAY_MS = 40;
   const BACKOFF_MS = [5000, 10000, 20000, 40000, 60000];
   const SNAPSHOT_LIMIT = 24;
   const SNAPSHOT_WEIGHT_LIMIT = 24000;
@@ -223,7 +222,7 @@ codexPlus.extension((ctx) => {
   let style = null;
   let pollTimer = null;
   let archiveRefreshTimer = null;
-  let archiveRefreshUntil = 0;
+  let archiveRefreshDelay = 250;
   let closeTimer = null;
   let scrollFrame = null;
   let dayScrollFrame = null;
@@ -236,13 +235,15 @@ codexPlus.extension((ctx) => {
   let nativeImageDialog = null;
   let shareTimer = null;
   let selectionTimer = null;
-  let selectionDetailsTimer = null;
   let themeObserver = null;
   let themeMedia = null;
   let trendHover = null;
+  let drawnTrend = null;
+  let drawnModels = null;
   let storageWarning = "";
   let selectedPeriod = "day";
   let selectedDate = dateKey(Date.now());
+  let lastPollDate = selectedDate;
   let customRange = localDayBounds(Date.now());
   let weekAnchor = "end";
   let pickerMonth = "";
@@ -297,10 +298,10 @@ codexPlus.extension((ctx) => {
   ])].slice(0, PRICE_MODEL_LIMIT));
   const snapshots = new Map();
   const historyWork = new Map();
+  const recoveredDays = new Map();
   let recentSummary = null;
   let recentSummaryWork = null;
   let shownPrimary = null;
-  let viewPreloadWork = false;
   const failures = new Map();
   const inFlight = new Map();
   const details = new Map();
@@ -439,30 +440,6 @@ codexPlus.extension((ctx) => {
       !!value.calendarDays]);
   }
 
-  function mainViewSelection(period) {
-    // 周标签原有行为是回到截至今天的一周；预加载与实际点击保持一致。
-    return selection(period, period === "week" && selectedPeriod !== "week" ? dateKey(Date.now()) : selectedDate);
-  }
-
-  async function preloadMainViews() {
-    if (viewPreloadWork || destroyed || document.hidden) return;
-    viewPreloadWork = true;
-    const views = ["day", "week", "month"].map(period => ({ period, value: mainViewSelection(period) }));
-    try {
-      for (const { period, value } of views) {
-        if (destroyed || document.hidden || selectionTimer !== null || selectionDetailsTimer !== null ||
-            inFlight.size >= MAX_IN_FLIGHT - 1 ||
-            selectionKey(value) !== selectionKey(mainViewSelection(period))) break;
-        const cached = snapshots.get(selectionKey(value));
-        const interval = !opened && period !== "day" ? CLOSED_RANGE_PRELOAD_MS : VIEW_PRELOAD_MS;
-        if (cached && Date.now() - cached.updatedAt < interval) continue;
-        await loadHistory(value, false, false);
-      }
-    } finally {
-      viewPreloadWork = false;
-    }
-  }
-
   function queryFor(value, includeTrend = true) {
     return {
       from: dateKey(value.startAt),
@@ -483,10 +460,14 @@ codexPlus.extension((ctx) => {
     if (recentSummaryWork || document.hidden || sessionScope !== "all" ||
         inFlight.size >= MAX_IN_FLIGHT - 1) return;
     const today = localDayBounds(Date.now());
-    const value = { startAt: addDays(today.startAt, -59), endAt: today.endAt, scope: "all", sessionId: "" };
+    const value = { startAt: addDays(today.startAt, -89), endAt: today.endAt, scope: "all", sessionId: "" };
     if (recentSummary?.value.endAt === value.endAt && Date.now() - recentSummary.updatedAt < VIEW_PRELOAD_MS) return;
-    recentSummaryWork = request(HISTORY_ROUTE, queryFor(value, false), "history:recent-summary").then(response => {
-      if (response?.rangeApplied === true && Array.isArray(response.days)) {
+    // 只传日历边界，避免预读占用宿主唯一的原会话回读任务。
+    const query = queryFor(value, false);
+    delete query.startAt;
+    delete query.endAt;
+    recentSummaryWork = request(HISTORY_ROUTE, query, "history:recent-summary").then(response => {
+      if (response?.source === COMMITTED_SOURCE && Array.isArray(response.days)) {
         if (recentSummary?.value.endAt === value.endAt &&
             recentSummary.response.classificationRevision?.[0] != null && waitingForEvidence(response)) return;
         recentSummary = { value, response, updatedAt: Date.now() };
@@ -502,15 +483,24 @@ codexPlus.extension((ctx) => {
   }
 
   function recentPrimary(value) {
-    const today = localDayBounds(Date.now());
-    if (!recentSummary || value.scope !== "all" ||
-        value.startAt < recentSummary.value.startAt ||
-        value.startAt >= recentSummary.value.endAt ||
-        Math.min(value.endAt, today.endAt) > recentSummary.value.endAt ||
+    if (value.scope !== "all" || value.includeLegacy === false ||
         value.startAt !== localDayBounds(value.startAt).startAt ||
         value.endAt !== localDayBounds(value.endAt).startAt) return null;
-    const { response, updatedAt } = recentSummary;
-    const selected = selectDays(response, value);
+    const summary = recentSummary?.response;
+    const days = new Map((summary?.days || []).map(day => [day.date, day]));
+    let updatedAt = recentSummary?.updatedAt || 0;
+    for (let at = value.startAt; at < value.endAt; at = addDays(at, 1)) {
+      const saved = recoveredDays.get(dateKey(at));
+      if (saved) {
+        days.set(saved.day.date, saved.day);
+        updatedAt = Math.max(updatedAt, saved.updatedAt);
+      }
+    }
+    if (!days.size && !summary) return null;
+    const response = { ...summary, days: [...days.values()], coverage: { precision: "day" } };
+    const cached = shownPrimary?.key === selectionKey(value) ? shownPrimary.snapshot : null;
+    if (cached?.updatedAt === updatedAt && cached.priceRevision === priceRevision) return cached;
+    const selected = selectDays(response, value, true);
     if (!selected.available) return null;
     if (waitingForEvidence(response)) selected.waitingForProviderEvidence = true;
     const steps = aggregateSteps(selected, false);
@@ -533,8 +523,12 @@ codexPlus.extension((ctx) => {
     snapshots.delete(key);
     snapshots.set(key, snapshot);
     snapshotWeight += snapshot.weight;
+    const current = opened ? selectionKey(selection()) : null;
+    const today = selectionKey({ ...localDayBounds(Date.now()), scope: "all", sessionId: "" });
     while (snapshots.size && (snapshots.size > SNAPSHOT_LIMIT || snapshotWeight > SNAPSHOT_WEIGHT_LIMIT)) {
-      const oldest = snapshots.keys().next().value;
+      // Visible results are not evictable just because their breakdown is unusually large.
+      const oldest = [...snapshots.keys()].find(candidate => candidate !== key && candidate !== current && candidate !== today);
+      if (oldest === undefined) break;
       snapshotWeight -= snapshots.get(oldest).weight;
       snapshots.delete(oldest);
     }
@@ -652,9 +646,9 @@ codexPlus.extension((ctx) => {
     return MODEL_PRICE_ALIASES[id] || (DEFAULT_MODEL_PRICES[id] ? id : undated);
   }
 
-  function selectDays(response, value) {
+  function selectDays(response, value, calendarPreview = false) {
     const nativeDays = value.sessionId ? response.scopedUsage?.days : response.days;
-    if (!Array.isArray(nativeDays) || response.rangeApplied !== true) {
+    if (!Array.isArray(nativeDays) || !calendarPreview && response.rangeApplied !== true) {
       throw new Error("宿主未返回该范围的用量快照");
     }
     const aliases = response.sessionAliases || {};
@@ -667,7 +661,8 @@ codexPlus.extension((ctx) => {
       throw new Error("宿主返回了不同的会话范围");
     }
     const native = new Map(nativeDays.map(day => [day.date, day]));
-    const legacy = value.scope === "all" && value.includeLegacy !== false ? response.legacyDays || {} : {};
+    const legacy = value.scope === "all" && value.includeLegacy !== false
+      ? response.legacyDays || recentSummary?.response.legacyDays || {} : {};
     const rangeCoverage = value.sessionId ? response.scopedUsage?.coverage : response.coverage;
     const coverage = rangeCoverage?.days || {};
     const dayAligned = value.startAt === localDayBounds(value.startAt).startAt &&
@@ -681,10 +676,11 @@ codexPlus.extension((ctx) => {
     let uncertain = false;
     let legacyUsed = false;
     let coveredDays = 0;
-    const capturedAt = typeof response.legacyCapturedAt === "number" ? response.legacyCapturedAt :
-      Date.parse(response.legacyCapturedAt);
+    const capture = response.legacyCapturedAt ?? recentSummary?.response.legacyCapturedAt;
+    const capturedAt = typeof capture === "number" ? capture : Date.parse(capture);
     const legacyEnd = Number.isFinite(capturedAt) ? localDayBounds(capturedAt).startAt : 0;
     const today = localDayBounds(Date.now()).startAt;
+    const recentFrom = addDays(today, -6);
     for (const key of keys) {
       const start = dateAt(key);
       if (!Number.isFinite(start) || start >= value.endAt || addDays(start, 1) <= value.startAt) continue;
@@ -694,7 +690,8 @@ codexPlus.extension((ctx) => {
       if (retainCoverage && complete) coverageDays[key] = "complete";
       const day = native.get(key);
       const archived = legacy[key];
-      let useLegacy = whole && !complete && archived && start < legacyEnd && start < today;
+      let useLegacy = whole && !complete && archived && start < legacyEnd && start < recentFrom &&
+        (!day || !!response.legacyDays && !calendarPreview);
       if (useLegacy && day && response.source === COMMITTED_SOURCE) {
         const current = day.usage;
         const saved = archived.usage;
@@ -709,11 +706,11 @@ codexPlus.extension((ctx) => {
             current.reasoningOutputTokens >= saved.reasoningOutputTokens));
       }
       if (useLegacy) {
-        rows.push({ ...archived, date: key, legacy: true });
+        rows.push(classifyHistory({ ...archived, date: key, legacy: true }, null, response.providerNames || {}));
         legacyUsed = true;
         uncertain = true;
       } else if (day) {
-        rows.push(day);
+        rows.push(start < recentFrom ? classifyHistory(day, archived, response.providerNames || {}) : day);
         uncertain ||= !complete;
         if (complete) coveredDays++;
       } else if (complete) {
@@ -737,7 +734,46 @@ codexPlus.extension((ctx) => {
     const trend = value.sessionId ? response.scopedUsage?.trend : response.trend;
     return { rows, uncertain, legacyUsed, available, precision, coverageDays, wholeDaysOnly,
       indexed: response.source === COMMITTED_SOURCE, providerNames: response.providerNames || {},
-      trend: !wholeDaysOnly && trend?.buckets?.length ? trend : null };
+      trend: !legacyUsed && !wholeDaysOnly && trend?.buckets?.length ? trend : null };
+  }
+
+  function missingProvider(row) {
+    const id = String(row.provider || row.providerId || "").trim();
+    return row.providerUnconfirmed ?? (!id ? !row.providerName :
+      /^(custom|codex_plus_managed|codex-plus-managed|codex-plus-gateway|unknown|null|undefined)$/i.test(id) &&
+      !row.classificationEvidence && !row.supplierClassificationEvidence && !(row.providerInferred && row.providerName));
+  }
+
+  // 旧摘要仅作归属线索，不把两份计量相加，也不改变原始模型或费用。
+  function classifyHistory(day, archived, names) {
+    const rows = day.breakdowns?.length ? day.breakdowns : day.models || [];
+    if (!rows.some(missingProvider)) return day;
+    const hints = new Map();
+    for (const row of [...rows, ...(archived?.breakdowns || [])]) {
+      if (missingProvider(row) || row.providerConflict || row.providerInferred) continue;
+      const id = row.provider || row.providerId || row.providerName;
+      const label = row.providerName || names[id] || id;
+      const model = modelName(row.model);
+      if (model === UNKNOWN_MODEL) continue;
+      const prior = hints.get(model);
+      hints.set(model, prior === undefined || prior?.label === label ? { id, label } : null);
+    }
+    const breakdowns = rows.map(row => {
+      if (!missingProvider(row)) return row;
+      const model = modelName(row.model);
+      const prefix = /^([^/]+)\/[^/]+$/.exec(row.model)?.[1].replace(/^cpx-/, "");
+      const hint = hints.get(model);
+      const named = prefix && model !== UNKNOWN_MODEL && (Object.hasOwn(names, prefix) || Object.values(names).includes(prefix) ||
+        prefix === hint?.id || prefix === hint?.label);
+      const id = named ? prefix : hint?.id;
+      const label = named ? names[id] || (prefix === hint?.id ? hint.label : prefix) : hint?.label;
+      const category = /(^|\/)group\//i.test(row.model) ? "历史聚合路由" :
+        /^(codex_plus_managed|codex-plus-managed|codex-plus-gateway)$/i.test(row.provider) ? "历史托管渠道" :
+        row.provider === "custom" ? "历史自定义渠道" : "历史用量（来源不详）";
+      return { ...row, provider: id || category, providerName: label || category,
+        providerUnconfirmed: false, providerInferred: true };
+    });
+    return { ...day, breakdowns };
   }
 
   function normalizePrice(entry) {
@@ -803,7 +839,7 @@ codexPlus.extension((ctx) => {
       usage.output * (price.output || 0)) / 1_000_000;
   }
 
-  function* aggregateSteps(selected, retainRows) {
+  function* aggregateSteps(selected, retainRows, prices = new Map(), trendOnly = false) {
     const { rows, trend, ...coverage } = selected;
     const result = {
       input: 0, output: 0, cached: 0, cachedKnown: true, countsKnown: true, calls: 0,
@@ -813,7 +849,6 @@ codexPlus.extension((ctx) => {
         countsKnown: true, cost: 0, unpriced: false, costs: { input: 0, output: 0, cached: 0 } },
     };
     const models = new Map();
-    const prices = new Map();
     const providerIdsByName = new Map();
     for (const [id, name] of Object.entries(selected.providerNames || {})) {
       if (typeof name !== "string" || !name) continue;
@@ -847,15 +882,6 @@ codexPlus.extension((ctx) => {
         breakdownUsage.cached += part.cached;
         breakdownUsage.cachedKnown &&= part.cachedKnown;
         breakdownUsage.countsKnown &&= part.countsKnown;
-        let model = models.get(name);
-        if (!model) {
-          model = { model: name, input: 0, output: 0, cached: 0, cachedKnown: true,
-            countsKnown: true, calls: 0, cost: 0, unpriced: false, pricedAny: false, providers: new Map() };
-          models.set(name, model);
-        }
-        for (const field of ["input", "output", "cached", "calls"]) model[field] += part[field];
-        model.cachedKnown &&= part.cachedKnown;
-        model.countsKnown &&= part.countsKnown;
         if (!prices.has(name)) prices.set(name, priceInfo(name).price);
         const price = prices.get(name);
         let pricedUsage = part;
@@ -869,58 +895,69 @@ codexPlus.extension((ctx) => {
         const cost = calculateCost(pricedUsage, price);
         const priced = cost !== null && pricedUsage.input + pricedUsage.output > 0;
         const unpriced = cost === null || !part.cachedKnown;
-        model.unpriced ||= unpriced;
-        model.pricedAny ||= priced;
         dayUnpriced ||= unpriced;
         if (cost !== null) {
-          model.cost += cost;
           dayCost += cost;
           dayPricedAny ||= priced;
         }
-        const providerId = String(row.provider || row.providerId || "");
-        const providerUnconfirmed = row.providerUnconfirmed ??
-          (/^(custom|codex_plus_managed|codex-plus-gateway|unknown|null|undefined)$/i.test(providerId.trim()) &&
-            !row.classificationEvidence && !row.supplierClassificationEvidence && !(row.providerInferred && row.providerName));
-        const provider = providerUnconfirmed ?
-          (selected.waitingForProviderEvidence ? "供应商归属更新中" : "供应商未确认") :
-          String(row.providerName || selected.providerNames?.[providerId] || providerId || "未记录供应商");
-        const role = ["main", "subagent"].includes(row.role) ? row.role : "unknown";
-        const inferred = row.inferred === true || row.modelInferred === true || row.providerInferred === true;
-        if (role === "subagent") {
-          for (const field of ["input", "output", "cached", "calls"]) result.subagents[field] += part[field];
-          result.subagents.cachedKnown &&= part.cachedKnown;
-          result.subagents.countsKnown &&= part.countsKnown;
-          result.subagents.unpriced ||= unpriced;
-          result.subagents.cost += cost || 0;
-        }
-        if (cost !== null) {
-          const cachedCost = pricedUsage.cached * (price.cachedInput || 0) / 1_000_000;
-          const outputCost = pricedUsage.output * (price.output || 0) / 1_000_000;
-          const costs = { input: cost - outputCost, output: outputCost, cached: cachedCost };
-          for (const field of ["input", "output", "cached"]) {
-            result.costs[field] += costs[field];
-            if (role === "subagent") result.subagents.costs[field] += costs[field];
+        const compactPart = compactDay ? { model: name, ...part,
+          ...(pricedUsage !== part ? { priceableUsage: pricedUsage } : {}) } : null;
+        // Trend buckets only need the totals and priceable components, not a second distribution.
+        if (!trendOnly) {
+          let model = models.get(name);
+          if (!model) {
+            model = { model: name, input: 0, output: 0, cached: 0, cachedKnown: true,
+              countsKnown: true, calls: 0, cost: 0, unpriced: false, pricedAny: false, providers: new Map() };
+            models.set(name, model);
           }
+          for (const field of ["input", "output", "cached", "calls"]) model[field] += part[field];
+          model.cachedKnown &&= part.cachedKnown;
+          model.countsKnown &&= part.countsKnown;
+          model.unpriced ||= unpriced;
+          model.pricedAny ||= priced;
+          model.cost += cost || 0;
+          const providerId = String(row.provider || row.providerId || "");
+          const providerUnconfirmed = missingProvider(row);
+          const provider = providerUnconfirmed ?
+            (selected.waitingForProviderEvidence ? "供应商归属更新中" : providerId ? "供应商未确认" : "未记录供应商") :
+            String(row.providerName || selected.providerNames?.[providerId] || providerId || "未记录供应商");
+          const role = ["main", "subagent"].includes(row.role) ? row.role : "unknown";
+          const inferred = row.inferred === true || row.modelInferred === true || row.providerInferred === true;
+          if (role === "subagent") {
+            for (const field of ["input", "output", "cached", "calls"]) result.subagents[field] += part[field];
+            result.subagents.cachedKnown &&= part.cachedKnown;
+            result.subagents.countsKnown &&= part.countsKnown;
+            result.subagents.unpriced ||= unpriced;
+            result.subagents.cost += cost || 0;
+          }
+          if (cost !== null) {
+            const cachedCost = pricedUsage.cached * (price.cachedInput || 0) / 1_000_000;
+            const outputCost = pricedUsage.output * (price.output || 0) / 1_000_000;
+            const costs = { input: cost - outputCost, output: outputCost, cached: cachedCost };
+            for (const field of ["input", "output", "cached"]) {
+              result.costs[field] += costs[field];
+              if (role === "subagent") result.subagents.costs[field] += costs[field];
+            }
+          }
+          const providerKey = selected.providerNames?.[providerId] ? providerId :
+            providerIdsByName.get(providerId || provider) || providerId || provider;
+          const key = providerUnconfirmed ? JSON.stringify([role]) : JSON.stringify([providerKey, role]);
+          let old = model.providers.get(key);
+          old ||= { providerKey: providerUnconfirmed ? null : providerKey, provider, role,
+            total: 0, calls: 0, cost: 0, unpriced: false, pricedAny: false, inferred: false };
+          if (providerId && row.providerName) old.provider = provider;
+          old.total += part.input + part.output;
+          old.calls += part.calls;
+          old.cost += cost || 0;
+          old.unpriced ||= unpriced;
+          old.pricedAny ||= priced;
+          old.inferred ||= inferred;
+          model.providers.set(key, old);
+          if (compactPart) Object.assign(compactPart, {
+            provider: providerId, providerName: provider, role, inferred, providerUnconfirmed,
+          });
         }
-        const providerKey = selected.providerNames?.[providerId] ? providerId :
-          providerIdsByName.get(providerId || provider) || providerId || provider;
-        const key = providerUnconfirmed ? JSON.stringify([role]) : JSON.stringify([providerKey, role]);
-        let old = model.providers.get(key);
-        old ||= { providerKey: providerUnconfirmed ? null : providerKey, provider, role,
-          total: 0, calls: 0, cost: 0, unpriced: false, pricedAny: false, inferred: false };
-        if (providerId && row.providerName) old.provider = provider;
-        old.total += part.input + part.output;
-        old.calls += part.calls;
-        old.cost += cost || 0;
-        old.unpriced ||= unpriced;
-        old.pricedAny ||= priced;
-        old.inferred ||= inferred;
-        model.providers.set(key, old);
-        if (compactDay) compactDay.breakdowns.push({
-          model: name, provider: providerId, providerName: provider, role,
-          inferred, providerUnconfirmed, ...part,
-          ...(pricedUsage !== part ? { priceableUsage: pricedUsage } : {}),
-        });
+        if (compactPart) compactDay.breakdowns.push(compactPart);
         weight++;
         if (retainRows && weight > SNAPSHOT_WEIGHT_LIMIT) {
           retainRows = false;
@@ -966,7 +1003,7 @@ codexPlus.extension((ctx) => {
     let trendWeight = 0;
     let trendSourceWeight = 0;
     if (trend) {
-      const parsed = yield* aggregateSteps({ rows: trend.buckets }, retainRows);
+      const parsed = yield* aggregateSteps({ rows: trend.buckets }, retainRows, prices, true);
       result.trend = { startAt: trend.startAt, endAt: trend.endAt, intervalMs: trend.intervalMs,
         precision: trend.precision, points: parsed.data.days };
       if (parsed.rows) retainedTrend = { ...result.trend, points: undefined, buckets: parsed.rows };
@@ -1000,7 +1037,7 @@ codexPlus.extension((ctx) => {
         step = steps.next();
         count++;
       } while (!step.done && count < 64 && performance.now() - start < 6);
-      if (!step.done) await new Promise(resolve => window.setTimeout(resolve, 0));
+      if (!step.done) await (window.scheduler?.yield?.() ?? new Promise(resolve => window.setTimeout(resolve, 0)));
       if (destroyed || cancelled()) return null;
     }
     return step.value;
@@ -1046,7 +1083,7 @@ codexPlus.extension((ctx) => {
   function stopArchiveRefresh() {
     window.clearTimeout(archiveRefreshTimer);
     archiveRefreshTimer = null;
-    archiveRefreshUntil = 0;
+    archiveRefreshDelay = 250;
   }
 
   function loadHistory(value, force = false, includeTrend = opened && selectionKey(selection()) === selectionKey(value)) {
@@ -1073,25 +1110,35 @@ codexPlus.extension((ctx) => {
         if (opened && selectionKey(selection()) === key) renderStatus();
         return null;
       }
+      const today = key === selectionKey({ ...localDayBounds(Date.now()), scope: "all", sessionId: "" });
       try {
         const preparing = !response.source;
         const trend = value.sessionId ? response.scopedUsage?.trend : response.trend;
         const precision = (value.sessionId ? response.scopedUsage?.coverage?.precision : null) ??
           response.coverage?.precision;
-        const waitingForTodayTrend = includeTrend && value.startAt === localDayBounds(Date.now()).startAt &&
+        const waitingForTrend = includeTrend &&
           precision !== "day" && trend?.precision !== "day" && !trend?.buckets?.length;
         if (opened && !document.hidden && selectionKey(selection()) === key && (includeTrend || value.calendarDays)) {
-          if (preparing || waitingForTodayTrend || response.archiveRecovery?.status === "pending") {
-            archiveRefreshUntil ||= Date.now() + 20000;
-            if (archiveRefreshTimer === null && Date.now() < archiveRefreshUntil) {
+          if (preparing || waitingForTrend || response.archiveRecovery?.status === "pending") {
+            if (archiveRefreshTimer === null && archiveRefreshDelay < POLL_MS) {
               archiveRefreshTimer = window.setTimeout(() => {
                 archiveRefreshTimer = null;
                 if (opened && !document.hidden && selectionKey(selection()) === key) void loadHistory(value);
-              }, 1000);
+              }, archiveRefreshDelay);
+              archiveRefreshDelay = Math.min(POLL_MS, archiveRefreshDelay * 2);
             }
           } else {
             stopArchiveRefresh();
           }
+        }
+        const selected = preparing ? null : selectDays(response, value);
+        const previous = snapshots.get(key);
+        // 跨日后，首轮空快照不能在索引尚未确认时继续充当今日零用量。
+        if (today && !selected?.available && previous && !previous.data.input && !previous.data.output) {
+          snapshots.delete(key);
+          snapshotWeight -= previous.weight;
+          renderTrigger();
+          if (opened && selectionKey(selection()) === key) renderSnapshot();
         }
         if (preparing) return snapshots.get(key) || null;
         const revision = response.revision ?? response.updatedAt;
@@ -1112,7 +1159,6 @@ codexPlus.extension((ctx) => {
           response.archiveRecovery?.status === "partial" && "部分原会话无法完整回读",
           response.archiveRecovery?.status === "unavailable" && "历史回读暂不可用",
         ].filter(Boolean);
-        const selected = selectDays(response, value);
         selected.waitingForProviderEvidence = waitingForProviderEvidence;
         if (!selected.available) {
           const pending = response.scan?.discoveryFinished === false || response.scan?.processing === true ||
@@ -1127,23 +1173,25 @@ codexPlus.extension((ctx) => {
         const statusKey = JSON.stringify([response.source, complete, countStatus, classificationStatus, response.classificationRevision,
           response.coverage, scoped?.coverage, response.legacyCapturedAt, response.legacyStatus,
           response.providerNames, response.scan?.discoveryFinished, response.archiveRecovery,
-          scanIssues, !!selected.trend]);
-        const previous = snapshots.get(key);
-        if (waitingForProviderEvidence && previous?.historicalEvidenceReady) {
+          scanIssues, !!selected.trend, dateKey(addDays(localDayBounds(Date.now()).startAt, -6)),
+          recentSummary?.response.legacyCapturedAt]);
+        // 今日新计量不等历史归属补证；计量不变时仍保留已确认的归属。
+        const usage = today && selected.rows.length ? usageValue(selected.rows[0]) : null;
+        const changedToday = usage?.countsKnown && previous && (usage.input !== previous.data.input ||
+          usage.output !== previous.data.output || usage.cached !== previous.data.cached || usage.calls !== previous.data.calls);
+        if (waitingForProviderEvidence && previous?.historicalEvidenceReady && !changedToday) {
           // 计量和归属仍按同一份已发布快照显示，不把补证过程当成归属撤回。
           previous.scanIssues = [...scanIssues, "显示上次归属"];
           if (opened && selectionKey(selection()) === key) renderStatus();
           return previous;
         }
-        if (selected.precision === "day" && response.archiveRecovery?.status === "pending" &&
-            (previous?.data.trend?.precision === "exact" || previous?.data.trend?.precision === "partial")) {
+        if (response.archiveRecovery?.status === "pending" && previous?.recovered) {
           // 回读缓存失效时，保留上次成套的分时数据和统计，直到新结果就绪。
-          previous.statusKey = statusKey;
-          previous.scanIssues = [...scanIssues, "显示上次分时结果"];
+          previous.scanIssues = [...scanIssues, "显示上次回读结果"];
           if (opened && selectionKey(selection()) === key) renderStatus();
           return previous;
         }
-        if (revision != null && previous?.revision === revision && previous.statusKey === statusKey &&
+        if (!changedToday && revision != null && previous?.revision === revision && previous.statusKey === statusKey &&
             (previous.source || previous.priceRevision === priceRevision) &&
             !(selected.trend && previous.data.trend?.priceStale)) {
           previous.updatedAt = Date.now();
@@ -1161,7 +1209,10 @@ codexPlus.extension((ctx) => {
         const initialPriceRevision = priceRevision;
         const parsed = await runSteps(aggregateSteps(selected, true), () => cancelled);
         if (!parsed || destroyed || cancelled) return null;
-        if (!selected.wholeDaysOnly && !selected.trend && previous?.data.trend && previous.priceRevision === initialPriceRevision) {
+        if (!selected.wholeDaysOnly && !selected.legacyUsed && !selected.trend && previous?.data.trend &&
+            previous.priceRevision === initialPriceRevision &&
+            previous.data.input === parsed.data.input && previous.data.output === parsed.data.output &&
+            previous.data.cached === parsed.data.cached && previous.data.calls === parsed.data.calls) {
           const previousTrend = previous.data.trend;
           const previousSource = previous.source?.trend;
           const sourceWeight = parsed.rows && previousSource
@@ -1176,22 +1227,32 @@ codexPlus.extension((ctx) => {
         const snapshot = {
           data: parsed.data, source: parsed.rows ? { ...selected, rows: parsed.rows, trend: parsed.trend } : null, value,
           updatedAt: Date.now(), trendReadAt: includeTrend && selected.trend ? Date.now() : previous?.trendReadAt || 0,
-          revision, statusKey, weight: parsed.weight,
+          revision, statusKey, weight: parsed.weight, waitingForTrend,
+          recovered: ["complete", "partial"].includes(response.archiveRecovery?.status),
+          pending: response.archiveRecovery?.status === "pending",
           priceRevision: initialPriceRevision, priceWork: null,
           complete, countStatus, classificationStatus, historicalEvidenceReady, legacyCapturedAt: response.legacyCapturedAt,
           legacyStatus: response.legacyStatus, scanIssues, indexing: response.scan?.discoveryFinished === false ||
             response.scan?.processing === true || response.scan?.pendingFiles > 0,
         };
         rememberSnapshot(key, snapshot);
+        if (value.scope === "all" && value.includeLegacy !== false && snapshot.recovered) {
+          for (const day of selected.rows) {
+            if (!day.legacy && day.date < response.scan?.preciseFrom && day.recordCount > 0) {
+              remember(recoveredDays, day.date, { day, updatedAt: snapshot.updatedAt }, 93);
+            }
+          }
+        }
         updateSnapshotPrice(key, snapshot);
-        if (value.scope === "all" && value.startAt === localDayBounds(Date.now()).startAt) renderTrigger();
+        if (today) renderTrigger();
         if (opened && selectionKey(selection()) === key) {
           renderSnapshot();
           refreshProviderPricing(snapshot);
         }
         return snapshot;
       } catch (error) {
-        const retryDelay = response.archiveRecovery?.status === "pending" ? 0 : POLL_MS;
+        const retryDelay = response.archiveRecovery?.status === "pending" ||
+          (today && response.status === "partial") ? 0 : POLL_MS;
         remember(failures, requestKey, { count: 1, retryAt: Date.now() + retryDelay, message: error.message }, 64);
         if (opened && selectionKey(selection()) === key) renderStatus();
         return null;
@@ -1212,8 +1273,7 @@ codexPlus.extension((ctx) => {
 
   function cancelSupersededRequests(value) {
     const today = { ...localDayBounds(Date.now()), scope: "all", sessionId: "" };
-    const keep = new Set([selectionKey(value), selectionKey(today),
-      ...["day", "week", "month"].map(period => selectionKey(mainViewSelection(period)))]);
+    const keep = new Set([selectionKey(value), selectionKey(today)]);
     for (const [key, work] of historyWork) {
       if (keep.has(key)) continue;
       work.cancel();
@@ -1231,35 +1291,19 @@ codexPlus.extension((ctx) => {
   function scheduleSelectionLoad(value) {
     stopArchiveRefresh();
     window.clearTimeout(selectionTimer);
-    window.clearTimeout(selectionDetailsTimer);
-    selectionDetailsTimer = null;
+    selectionTimer = null;
+    if (!opened) return;
     const key = selectionKey(value);
     const timer = window.setTimeout(async () => {
       if (destroyed || document.hidden || selectionKey(selection()) !== key) {
         selectionTimer = null;
         return;
       }
-      if (!opened) {
-        selectionTimer = null;
-        void preloadMainViews();
-        return;
-      }
-      const cached = snapshots.has(key);
-      const today = localDayBounds(Date.now());
-      const todayTrend = selectedPeriod === "day" && value.startAt === today.startAt;
-      const includeTrend = !value.calendarDays && (cached || todayTrend);
-      await loadHistory(value, false, includeTrend);
+      await loadHistory(value);
       if (selectionTimer !== timer) return;
       selectionTimer = null;
       if (destroyed || document.hidden || !opened || selectionKey(selection()) !== key) return;
-      // Let another date selection supersede secondary work before it reaches the host.
-      selectionDetailsTimer = window.setTimeout(() => {
-        selectionDetailsTimer = null;
-        if (destroyed || document.hidden || !opened || selectionKey(selection()) !== key) return;
-        if (!includeTrend && !value.calendarDays) void loadHistory(value);
-        void preloadExecutions(value);
-        void preloadMainViews();
-      }, SELECTION_DELAY_MS);
+      void loadExecutions(value);
     }, SELECTION_DELAY_MS);
     selectionTimer = timer;
   }
@@ -1362,15 +1406,15 @@ codexPlus.extension((ctx) => {
     return providerRankingWork;
   }
 
-  async function refreshProviderPricing(snapshot) {
-    if (!opened || document.hidden || inFlight.size >= MAX_IN_FLIGHT - 1) return;
-    const showPrices = !panel.querySelector(".codex-daily-price-panel").hidden;
+  async function refreshProviderPricing(snapshot, forTrigger = false) {
+    if (destroyed || (!opened && !forTrigger) || document.hidden || inFlight.size >= MAX_IN_FLIGHT - 1) return;
+    const showPrices = !forTrigger && !panel.querySelector(".codex-daily-price-panel").hidden;
     const models = showPrices ? [...priceModels] : (snapshot?.data.models || [])
       .filter(model => !model.isOther).map(model => model.model);
     if (showPrices || models.some(model => model !== UNKNOWN_MODEL &&
         ["auto", "codexpp"].includes(priceInfo(model).selection))) {
       await loadCatalogPrices();
-      if (destroyed || !opened || document.hidden) return;
+      if (destroyed || (!opened && !forTrigger) || document.hidden) return;
     }
     let needsDirectory = showPrices;
     let needsRanking = false;
@@ -1384,7 +1428,7 @@ codexPlus.extension((ctx) => {
     if (!needsDirectory) return;
     void loadProviderPrices().then(() => {
       if (needsRanking && snapshot?.data.indexed && providerPrices?.length &&
-          !destroyed && opened && !document.hidden && inFlight.size < MAX_IN_FLIGHT - 1) {
+          !destroyed && (opened || forTrigger) && !document.hidden && inFlight.size < MAX_IN_FLIGHT - 1) {
         return loadProviderRanking();
       }
     });
@@ -1977,17 +2021,6 @@ codexPlus.extension((ctx) => {
     return state;
   }
 
-  async function preloadExecutions(value) {
-    const key = selectionKey(value);
-    await loadExecutions(value);
-    if (executionSearch) return;
-    for (const kind of ["skill", "plugin", "tool"]) {
-      if (destroyed || document.hidden || !opened || selectionKey(selection()) !== key) return;
-      const state = executionStateFor(value, kind, "");
-      if (!state.pages.has(0)) await loadExecutions(value, 0, false, kind, "");
-    }
-  }
-
   async function loadExecutions(value, page = 0, force = false, kind = toolKind, search = executionSearch) {
     if (!opened || value.scope === "current" && !value.sessionId) return;
     const key = selectionKey(value);
@@ -2397,6 +2430,9 @@ codexPlus.extension((ctx) => {
       #${PANEL_ID} .codex-daily-tools{margin:18px -14px 0;padding:0 14px;border-top:1px solid var(--line)}
       #${PANEL_ID} .codex-daily-tools>summary{display:flex;align-items:center;min-height:44px;margin:0 -14px;padding:10px 14px;font-size:13px;font-weight:650;background:var(--hover)}
       #${PANEL_ID} .codex-daily-tools>summary:hover{background:var(--tertiary)}
+      #${PANEL_ID} .codex-daily-tools:not([open])>summary{background:color-mix(in srgb,var(--blue) 2.5%,var(--bg))}
+      #${PANEL_ID} .codex-daily-tools:not([open])>summary:hover{background:color-mix(in srgb,var(--blue) 6%,var(--bg))}
+      #${PANEL_ID} .codex-daily-tools:not([open])>summary::before{border-color:color-mix(in srgb,var(--blue) 50%,var(--muted))}
       #${PANEL_ID} .codex-daily-tools>summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
       #${PANEL_ID} .codex-daily-tools>summary::before{order:3;margin:0 2px}
       #${PANEL_ID} .codex-daily-tools>summary .codex-daily-section-meta{font-weight:500;font-variant-numeric:tabular-nums}
@@ -2500,6 +2536,8 @@ codexPlus.extension((ctx) => {
       #${PANEL_ID} .codex-daily-price-fields input{width:100%;font-size:12px}
       #${PANEL_ID} .codex-daily-price-actions{display:flex;gap:5px}
       #${PANEL_ID} .codex-daily-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:11px -14px 0;border-top:1px solid var(--line);padding:10px 14px 14px;background:var(--bg);color:var(--muted);font-size:11px}
+      #${PANEL_ID} .codex-daily-tools:not([open]) + .codex-daily-price-panel,
+      #${PANEL_ID} .codex-daily-tools:not([open]) + .codex-daily-price-panel[hidden] + .codex-daily-foot{margin-top:0}
       #${PANEL_ID} .codex-daily-tools[open]:has(.codex-daily-timeline-axis:not([hidden])) + .codex-daily-price-panel[hidden] + .codex-daily-foot{margin-top:0;padding-top:21px}
       #${PANEL_ID} .codex-daily-foot-status{display:grid;gap:2px;min-width:0}
       #${PANEL_ID} .codex-daily-share{display:flex;align-items:center;gap:5px;flex:none;min-height:28px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--hover);color:var(--text);font-size:11px}
@@ -3096,11 +3134,16 @@ codexPlus.extension((ctx) => {
 
   function renderTrend(days, trend = null, pricesCurrent = true, data = null, partial = false) {
     const svg = panel.querySelector(".codex-daily-trend-svg");
+    const range = selection();
+    const key = selectionKey(range);
+    const now = Date.now();
+    const drawKey = `${key}:${selectedPeriod}:${trendMetric}:${compactNumbers}:${pricesCurrent}:${partial}`;
+    if (drawnTrend?.svg === svg && drawnTrend.key === drawKey &&
+        drawnTrend.data === data && drawnTrend.trend === trend && now < drawnTrend.nextPointAt) return;
+    drawnTrend = { svg, key: drawKey, data, trend, nextPointAt: Infinity };
     const labels = panel.querySelector(".codex-daily-trend-labels");
     const peak = panel.querySelector(".codex-daily-trend-peak");
     const tooltip = panel.querySelector(".codex-daily-trend-tooltip");
-    const range = selection();
-    const key = selectionKey(range);
     const pointer = trendHover?.key === key && trendHover.period === selectedPeriod && trendHover.index >= 0
       ? trendHover.pointer : null;
     tooltip.hidden = true;
@@ -3116,10 +3159,13 @@ codexPlus.extension((ctx) => {
       return;
     }
     const priceStale = !pricesCurrent || !["week", "month"].includes(selectedPeriod) && !!trend?.priceStale;
-    const now = Date.now();
     const values = points.map(point => {
       const start = Number.isFinite(point.startAt) ? point.startAt : dateAt(point.date);
-      return start > now ? null : trendMetric === "cost"
+      if (start > now) {
+        drawnTrend.nextPointAt = Math.min(drawnTrend.nextPointAt, start);
+        return null;
+      }
+      return trendMetric === "cost"
         ? trendCost(point, priceStale) : point.countsKnown === false ? null : point.total;
     });
     const max = Math.max(Number.EPSILON, ...values.filter(value => value != null));
@@ -3346,6 +3392,9 @@ codexPlus.extension((ctx) => {
 
   function renderModels(data, priceReady) {
     const list = panel.querySelector(".codex-daily-model-list");
+    const drawKey = `${bySupplier}:${trendMetric}:${compactNumbers}:${priceReady}`;
+    if (drawnModels?.list === list && drawnModels.key === drawKey && drawnModels.data === data) return;
+    drawnModels = { list, key: drawKey, data };
     const mode = bySupplier ? "supplier" : "model";
     const label = bySupplier ? "供应商" : "模型";
     const openedGroups = new Set(list.dataset.mode === mode ?
@@ -3361,8 +3410,10 @@ codexPlus.extension((ctx) => {
       ? data.breakdownTruncated ? "部分分类已合并" : `${groups.length} 个${label}` : "";
     list.innerHTML = groups.map(group => {
       const open = openedGroups.has(group.key);
+      const estimate = bySupplier && group.parts.some(part => part.inferred)
+        ? '<span class="codex-daily-cost-partial" title="部分归属根据历史记录推断">含推断</span>' : "";
       return `<details class="codex-daily-model" data-model="${escapeHtml(group.key)}"${open ? " open" : ""}>
-        <summary><span class="codex-daily-model-name">${escapeHtml(group.label)}</span><span class="codex-daily-model-total">${modelUsageMarkup(group.total, group.cost, group.unpriced, group.pricedAny, priceReady)}</span></summary>
+        <summary><span class="codex-daily-model-name">${escapeHtml(group.label)}${estimate}</span><span class="codex-daily-model-total">${modelUsageMarkup(group.total, group.cost, group.unpriced, group.pricedAny, priceReady)}</span></summary>
         <div class="codex-daily-model-parts">${open ? distributionDetails(group.parts, priceReady) : ""}</div>
       </details><div class="codex-daily-model-bar" aria-hidden="true"><i style="width:${Math.min(100, 100 * (trendMetric === "cost" ? priceReady ? group.cost : 0 : group.total) / Math.max(Number.EPSILON, trendMetric === "cost" ? data.cost : data.input + data.output))}%"></i></div>`;
     }).join("") || (data ? `<div class="codex-daily-execution-empty">暂无${label}记录</div>` : "");
@@ -4188,8 +4239,6 @@ codexPlus.extension((ctx) => {
     executionMetadataDue = 0;
     if (selectionTimer) window.clearTimeout(selectionTimer);
     selectionTimer = null;
-    window.clearTimeout(selectionDetailsTimer);
-    selectionDetailsTimer = null;
     cancelSupersededRequests({ ...localDayBounds(Date.now()), scope: "all", sessionId: "" });
     panel.classList.remove("is-visible");
     root.querySelector(".codex-daily-trigger").setAttribute("aria-expanded", "false");
@@ -4661,6 +4710,12 @@ codexPlus.extension((ctx) => {
     pollTimer = null;
     if (destroyed || document.hidden) return;
     pollTimer = window.setTimeout(poll, POLL_MS);
+    const day = dateKey(Date.now());
+    if (day !== lastPollDate) {
+      if (!opened && selectedPeriod === "day" && selectedDate === lastPollDate) selectedDate = day;
+      lastPollDate = day;
+      renderTrigger();
+    }
     if (selectionTimer !== null) return;
     const today = { ...localDayBounds(Date.now()), scope: "all", sessionId: "" };
     const nextSession = scopeSession();
@@ -4677,9 +4732,14 @@ codexPlus.extension((ctx) => {
         renderToolCalls();
       }
     }
-    if (opened && selectionDetailsTimer === null) {
+    if (opened) {
       const value = selection();
-      void loadHistory(value, false, !value.calendarDays);
+      const cached = snapshots.get(selectionKey(value));
+      if (archiveRefreshTimer === null && (!cached || value.endAt > today.startAt ||
+          cached.pending || cached.waitingForTrend || failures.has(`history:${selectionKey(value)}`) ||
+          Date.now() - cached.updatedAt >= VIEW_PRELOAD_MS)) {
+        void loadHistory(value, false, !value.calendarDays);
+      }
       if (toolsOpen) {
         // 搜索列表只在详情版本过期时刷新；统计仍使用未筛选结果。
         const unfiltered = executionStateFor(value, toolKind, "");
@@ -4694,10 +4754,11 @@ codexPlus.extension((ctx) => {
     if (!opened || selectionKey(selection()) !== selectionKey(today)) {
       const cached = snapshots.get(selectionKey(today));
       const warmTrend = !opened && Date.now() - (cached?.trendReadAt || 0) >= VIEW_PRELOAD_MS;
-      void loadHistory(today, false, warmTrend);
+      void loadHistory(today, false, warmTrend).then(snapshot => {
+        if (trendMetric === "cost" && snapshot) return refreshProviderPricing(snapshot, true);
+      });
     }
     preloadRecentSummary();
-    void preloadMainViews();
   }
 
   function handleVisibility() {
@@ -4744,7 +4805,6 @@ codexPlus.extension((ctx) => {
     if (searchTimer) window.clearTimeout(searchTimer);
     if (shareTimer) window.clearTimeout(shareTimer);
     if (selectionTimer) window.clearTimeout(selectionTimer);
-    window.clearTimeout(selectionDetailsTimer);
     if (executionHoverTimer) window.clearTimeout(executionHoverTimer);
     if (executionMetadataTimer) window.clearTimeout(executionMetadataTimer);
     for (const task of inFlight.values()) task.cancel();
@@ -4765,6 +4825,7 @@ codexPlus.extension((ctx) => {
     panel?.remove();
     style?.remove();
     snapshots.clear();
+    recoveredDays.clear();
     executionStates.clear();
     executionSummaries.clear();
     executionMetadata.clear();
