@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Usage Ledger
 // @namespace    codex-plus-plus
-// @version      2.1.65
+// @version      2.2.3
 // @description  使用 Codex++ 快照展示用量与工具执行。
 // @match        app://-/*
 // @run-at       document-start
@@ -10,7 +10,7 @@
 codexPlus.extension((ctx) => {
   "use strict";
 
-  const VERSION = "2.1.65";
+  const VERSION = "2.2.3";
   const BUILD_ID = `${VERSION}-history`;
   const API_KEY = "__codexDailyTokenUsage";
   const ROOT_ID = "codex-daily-token-usage";
@@ -1131,16 +1131,16 @@ codexPlus.extension((ctx) => {
             stopArchiveRefresh();
           }
         }
-        const selected = preparing ? null : selectDays(response, value);
         const previous = snapshots.get(key);
-        // 跨日后，首轮空快照不能在索引尚未确认时继续充当今日零用量。
-        if (today && !selected?.available && previous && !previous.data.input && !previous.data.output) {
-          snapshots.delete(key);
-          snapshotWeight -= previous.weight;
-          renderTrigger();
-          if (opened && selectionKey(selection()) === key) renderSnapshot();
+        if (preparing) return previous || null;
+        const selected = selectDays(response, value);
+        // 今日首笔入账前只展示已索引的零值，保留未完成标记；重扫不能覆盖已有记录。
+        const scan = response.scan;
+        if (today && !previous?.data.days.length && !response.days.length && selected.precision === "exact" &&
+            response.coverage?.reason === "discovery-unconfirmed" && response.countStatus?.uncertainEvents === 0 &&
+            scan?.ready && scan.processing && !scan.failedSources && !scan.sourceIssues && !scan.storageBlocked && !scan.storageError) {
+          selected.available = true;
         }
-        if (preparing) return snapshots.get(key) || null;
         const revision = response.revision ?? response.updatedAt;
         const scoped = value.sessionId ? response.scopedUsage : null;
         const countStatus = scoped?.countStatus ?? response.countStatus;
@@ -1462,7 +1462,7 @@ codexPlus.extension((ctx) => {
   }
 
   async function searchExecutions(query, requestKey, force, current) {
-    const terms = executionSearchTerms(query.search);
+    const terms = query.kind === "tool" ? executionSearchTerms(query.search) : [query.search];
     if (terms.length === 1) return request("/usage/executions", query, requestKey, force);
     let position = query.cursor ? JSON.parse(query.cursor) : { term: 0, cursor: null };
     let result = null;
@@ -2006,7 +2006,16 @@ codexPlus.extension((ctx) => {
     if (opened && executionExpanded === key) renderExecutionRows(true);
   }
 
-  function newExecutionState(value, kind = toolKind, search = executionSearch) {
+  function executionFilter(value, kind) {
+    if (!executionSearch || kind === "tool") return executionSearch;
+    // 时间轴可直接筛选；分组被截断或宿主未提供时间轴时，改用分类分页搜索。
+    const base = executionStates.get(JSON.stringify([selectionKey(value), kind, ""]));
+    if (!base?.pages.has(0)) return "";
+    const activity = base.activity;
+    return !activity?.groups || activity.groupCount > activity.groups.length ? executionSearch : "";
+  }
+
+  function newExecutionState(value, kind, search) {
     return {
       key: selectionKey(value), value, page: 0, targetPage: 0, cursors: [null], pages: new Map(),
       kind, search, revision: null, staleDetailRevision: null, coverage: null, dailySummaries: null, activity: null,
@@ -2014,18 +2023,18 @@ codexPlus.extension((ctx) => {
     };
   }
 
-  function executionStateFor(value, kind = toolKind, search = executionSearch) {
+  function executionStateFor(value, kind = toolKind, search = executionFilter(value, kind)) {
     const key = JSON.stringify([selectionKey(value), kind, search]);
     const state = executionStates.get(key) || newExecutionState(value, kind, search);
     remember(executionStates, key, state, EXECUTION_STATE_LIMIT);
     return state;
   }
 
-  async function loadExecutions(value, page = 0, force = false, kind = toolKind, search = executionSearch) {
+  async function loadExecutions(value, page = 0, force = false, kind = toolKind, search = executionFilter(value, kind)) {
     if (!opened || value.scope === "current" && !value.sessionId) return;
     const key = selectionKey(value);
     const state = executionStateFor(value, kind, search);
-    if (kind === toolKind && search === executionSearch && key === selectionKey(selection())) {
+    if (kind === toolKind && search === executionFilter(value, kind) && key === selectionKey(selection())) {
       executionState = state;
     }
     if (state.targetPage !== page) return;
@@ -2037,7 +2046,7 @@ codexPlus.extension((ctx) => {
       ...(cursor ? { cursor } : {}),
       ...(page && state.revision != null ? { revision: state.revision } : {}),
       ...(search ? { search } : {}),
-      ...(!search ? { kind: state.kind === "plugin" ? "mcp" : state.kind } : {}),
+      kind: state.kind === "plugin" ? "mcp" : state.kind,
       ...(!search && state.kind !== "tool" ? { includeActivitySummary: true } : {}),
     };
     const requestKey = `execution:${key}:${state.kind}:${page}:${search}`;
@@ -2131,7 +2140,12 @@ codexPlus.extension((ctx) => {
     remember(state.pages, page, pageData, 3);
     state.cursors[page + 1] = pageData.nextCursor;
     if (page === 0) state.cursors.length = 2;
-    if (executionState === state) renderToolCalls();
+    if (executionState === state) {
+      if (!state.search && executionFilter(state.value, state.kind)) {
+        void loadExecutions(state.value);
+      }
+      renderToolCalls();
+    }
   }
 
   function applyQueuedExecutionPage() {
@@ -2430,9 +2444,8 @@ codexPlus.extension((ctx) => {
       #${PANEL_ID} .codex-daily-tools{margin:18px -14px 0;padding:0 14px;border-top:1px solid var(--line)}
       #${PANEL_ID} .codex-daily-tools>summary{display:flex;align-items:center;min-height:44px;margin:0 -14px;padding:10px 14px;font-size:13px;font-weight:650;background:var(--hover)}
       #${PANEL_ID} .codex-daily-tools>summary:hover{background:var(--tertiary)}
-      #${PANEL_ID} .codex-daily-tools:not([open])>summary{background:color-mix(in srgb,var(--blue) 2.5%,var(--bg))}
-      #${PANEL_ID} .codex-daily-tools:not([open])>summary:hover{background:color-mix(in srgb,var(--blue) 6%,var(--bg))}
-      #${PANEL_ID} .codex-daily-tools:not([open])>summary::before{border-color:color-mix(in srgb,var(--blue) 50%,var(--muted))}
+      #${PANEL_ID} .codex-daily-tools:not([open])>summary{background:color-mix(in srgb,var(--text) 2.2%,var(--bg))}
+      #${PANEL_ID} .codex-daily-tools:not([open])>summary:hover{background:var(--hover)}
       #${PANEL_ID} .codex-daily-tools>summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
       #${PANEL_ID} .codex-daily-tools>summary::before{order:3;margin:0 2px}
       #${PANEL_ID} .codex-daily-tools>summary .codex-daily-section-meta{font-weight:500;font-variant-numeric:tabular-nums}
@@ -2639,7 +2652,7 @@ codexPlus.extension((ctx) => {
             <button type="button" data-kind="tool" aria-pressed="false"><span class="codex-daily-category-symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span><span class="codex-daily-category-name">工具执行</span><strong data-field="toolCount">—</strong></button>
           </div>
           <div class="codex-daily-execution">
-            <div class="codex-daily-execution-header"><input class="codex-daily-execution-search" type="search" aria-label="搜索工具名称或已查看详情" placeholder="搜索名称或已查看详情" title="搜索所有工具名称、命名空间及已查看的详情" autocomplete="off"></div>
+            <div class="codex-daily-execution-header"><input class="codex-daily-execution-search" type="search" autocomplete="off"></div>
             <div class="codex-daily-execution-search-scope" data-field="executionSearchScope" hidden></div>
             <div class="codex-daily-execution-view">
               <div class="codex-daily-activity-list" role="list" aria-label="工具调用时间轴" hidden><div class="codex-daily-activity-canvas"></div></div>
@@ -3496,8 +3509,10 @@ codexPlus.extension((ctx) => {
     const state = executionState;
     const page = state?.pages.get(state.page);
     let records = page?.items || [];
-    const needle = executionSearch.toLowerCase();
+    const needle = state?.search.toLowerCase();
     if (needle) {
+      const kind = state.kind === "plugin" ? "mcp" : state.kind;
+      records = records.filter(record => record.kind === kind);
       const matches = record => {
         const cached = details.get(executionKey(record));
         const detail = cached?.viewRevision === state?.revision && !executionDetailExpired(record) ?
@@ -3511,7 +3526,7 @@ codexPlus.extension((ctx) => {
         const ids = new Set(records.map(executionKey));
         const local = [];
         for (const detail of details.values()) {
-          if (detail.origin === state.key && detail.viewRevision === state.revision &&
+          if (detail.record.kind === kind && detail.origin === state.key && detail.viewRevision === state.revision &&
               !executionDetailExpired(detail.record) &&
               !ids.has(executionKey(detail.record)) && matches(detail.record)) {
             local.push(detail.record);
@@ -3544,7 +3559,7 @@ codexPlus.extension((ctx) => {
     const state = executionState;
     const page = state?.pages.get(state.page);
     for (const button of panel.querySelectorAll("[data-kind]")) {
-      button.setAttribute("aria-pressed", String(!executionSearch && button.dataset.kind === toolKind));
+      button.setAttribute("aria-pressed", String(button.dataset.kind === toolKind));
     }
     renderExecutionTotals(selectionKey(selection()));
     const coverage = panel.querySelector('[data-field="executionCoverage"]');
@@ -3555,19 +3570,22 @@ codexPlus.extension((ctx) => {
     if (state?.storageLimited && state.error !== "宿主索引存储受限") {
       coverage.textContent += " · 索引存储受限";
     }
+    const input = panel.querySelector(".codex-daily-execution-search");
+    const label = { skill: "技能", plugin: "插件 · MCP", tool: "工具执行" }[toolKind];
+    input.placeholder = toolKind === "tool" ? "搜索工具名称或已查看详情" : `搜索${label}名称或命名空间`;
+    input.setAttribute("aria-label", input.placeholder);
     const searchScope = panel.querySelector('[data-field="executionSearchScope"]');
-    searchScope.hidden = !executionSearch;
-    searchScope.textContent = state?.searchApplied ?
-      "所有工具 · 名称、命名空间及已查看详情" : "所有工具 · 当前页及已查看详情";
+    searchScope.hidden = !state?.search;
+    searchScope.textContent = `${label} · ${state?.searchApplied ? "名称、命名空间" : "当前页"}及已查看详情`;
     panel.querySelector('[data-action="previous-execution-page"]').disabled = !state || state.page === 0;
     panel.querySelector('[data-action="next-execution-page"]').disabled = !page?.nextCursor;
     const records = executionItems();
     const list = panel.querySelector(".codex-daily-execution-list");
-    const empty = panel.querySelector(".codex-daily-execution-empty");
-    const grouped = !executionSearch && toolKind !== "tool" && Array.isArray(state?.activity?.groups);
+    const empty = panel.querySelector(".codex-daily-execution-view > .codex-daily-execution-empty");
+    const grouped = !state?.search && toolKind !== "tool" && Array.isArray(state?.activity?.groups);
     if (!grouped) hideActivityHover();
-    const timelineVisible = !executionSearch && toolKind !== "tool";
-    const groups = grouped ? state.activity.groups : [];
+    const timelineVisible = !state?.search && toolKind !== "tool";
+    const groups = grouped ? activityGroups() : [];
     panel.querySelector(".codex-daily-execution-view").classList.toggle("is-grouped", timelineVisible);
     empty.hidden = grouped ? groups.length > 0 : records.length > 0;
     empty.textContent = state?.error || (!page ? "正在读取工具记录…" :
@@ -3590,8 +3608,9 @@ codexPlus.extension((ctx) => {
       }
     }
     if (grouped) {
-      if (activityList.dataset.key !== `${state.key}:${state.kind}`) {
-        activityList.dataset.key = `${state.key}:${state.kind}`;
+      const activityKey = `${state.key}:${state.kind}:${executionSearch}`;
+      if (activityList.dataset.key !== activityKey) {
+        activityList.dataset.key = activityKey;
         activityList.scrollTop = 0;
       }
       activityList.querySelector(".codex-daily-activity-canvas").style.height = `${groups.length * ACTIVITY_ROW_HEIGHT}px`;
@@ -3625,6 +3644,13 @@ codexPlus.extension((ctx) => {
     body.scrollTop = bodyScrollTop;
   }
 
+  function activityGroups() {
+    const needle = executionSearch.toLowerCase();
+    const kind = toolKind === "plugin" ? "mcp" : toolKind;
+    return executionState.activity.groups.filter(group => group.kind === kind &&
+      (!needle || [group.name, group.namespace].some(text => text?.toLowerCase().includes(needle))));
+  }
+
   function renderActivityRows(force = false) {
     const list = panel?.querySelector(".codex-daily-activity-list");
     if (!list || list.hidden) return;
@@ -3646,7 +3672,7 @@ codexPlus.extension((ctx) => {
     const now = Date.now();
     const current = now >= activity.startAt && now < executionState.value.endAt
       ? `<path class="codex-daily-activity-now" d="M${((now - activity.startAt) * 640 / span).toFixed(1)} 0v16" style="stroke:var(--muted);stroke-width:1;opacity:.7"/>` : "";
-    const rows = activity.groups.slice(start, start + 10).map(group => ({
+    const rows = activityGroups().slice(start, start + 10).map(group => ({
       group,
       marks: group.timeline.map(([bucket, count, firstAt]) => {
         const key = JSON.stringify([group.kind, group.namespace || "", group.name, bucket]);
@@ -4257,6 +4283,32 @@ codexPlus.extension((ctx) => {
     }, 180);
   }
 
+  function filterToolCalls(kind) {
+    hideExecutionHover();
+    hideActivityHover();
+    window.clearTimeout(searchTimer);
+    searchTimer = null;
+    const changedCard = kind !== toolKind;
+    toolKind = kind;
+    executionSearch = panel.querySelector(".codex-daily-execution-search").value.trim();
+    const state = executionStateFor(selection());
+    if (state !== executionState) cancelExecutionRequests();
+    executionState = state;
+    state.page = state.targetPage = 0;
+    executionExpanded = "";
+    queuedExecutionPage = null;
+    executionScrollTop = 0;
+    panel.querySelector(".codex-daily-execution-list").scrollTop = 0;
+    renderToolCalls();
+    if (changedCard || state.search || kind === "tool" || !state.activity) {
+      void loadExecutions(state.value, 0, true);
+    }
+    if (state.search && !executionSummaries.has(state.key)) {
+      const unfiltered = executionStateFor(state.value, kind, "");
+      void loadExecutions(state.value, unfiltered.targetPage, false, kind, "");
+    }
+  }
+
   function bindEvents() {
     const trigger = root.querySelector(".codex-daily-trigger");
     const resize = panel.querySelector(".codex-daily-resize");
@@ -4344,31 +4396,7 @@ codexPlus.extension((ctx) => {
         setMetric(target.dataset.trendMetric);
         return;
       }
-      if (target.dataset.kind) {
-        hideExecutionHover();
-        toolKind = target.dataset.kind;
-        if (searchTimer) window.clearTimeout(searchTimer);
-        searchTimer = null;
-        const search = panel.querySelector(".codex-daily-execution-search").value.trim();
-        if (search !== executionSearch) {
-          cancelExecutionRequests();
-          executionSearch = search;
-        }
-        executionState = executionStateFor(selection());
-        executionState.page = 0;
-        executionState.targetPage = 0;
-        executionExpanded = "";
-        queuedExecutionPage = null;
-        executionScrollTop = 0;
-        panel.querySelector(".codex-daily-execution-list").scrollTop = 0;
-        renderToolCalls();
-        void loadExecutions(selection());
-        if (executionSearch && !executionSummaries.has(executionState.key)) {
-          const unfiltered = executionStateFor(selection(), toolKind, "");
-          void loadExecutions(unfiltered.value, unfiltered.targetPage, false, unfiltered.kind, "");
-        }
-        return;
-      }
+      if (target.dataset.kind) return filterToolCalls(target.dataset.kind);
       if (target.dataset.executionIndex != null) {
         hideExecutionHover();
         const records = executionItems();
@@ -4654,25 +4682,9 @@ codexPlus.extension((ctx) => {
         renderActivityRows();
       });
     }, { passive: true });
-    panel.querySelector(".codex-daily-execution-search").addEventListener("input", event => {
+    panel.querySelector(".codex-daily-execution-search").addEventListener("input", () => {
       if (searchTimer) window.clearTimeout(searchTimer);
-      const value = event.currentTarget.value.trim();
-      searchTimer = window.setTimeout(() => {
-        searchTimer = null;
-        cancelExecutionRequests();
-        executionSearch = value;
-        executionState = executionStateFor(selection());
-        executionExpanded = "";
-        queuedExecutionPage = null;
-        executionScrollTop = 0;
-        panel.querySelector(".codex-daily-execution-list").scrollTop = 0;
-        renderToolCalls();
-        void loadExecutions(selection(), 0, true);
-        if (value && !executionSummaries.has(executionState.key)) {
-          const unfiltered = executionStateFor(selection(), toolKind, "");
-          void loadExecutions(unfiltered.value, unfiltered.targetPage, false, unfiltered.kind, "");
-        }
-      }, 180);
+      searchTimer = window.setTimeout(() => filterToolCalls(toolKind), 180);
     });
     panel.addEventListener("keydown", event => {
       if (event.key === "Escape" && !calendar.hidden) {
