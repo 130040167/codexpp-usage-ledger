@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Usage Ledger
 // @namespace    codex-plus-plus
-// @version      2.2.3
+// @version      2.3.1
 // @description  使用 Codex++ 快照展示用量与工具执行。
 // @match        app://-/*
 // @run-at       document-start
@@ -10,7 +10,7 @@
 codexPlus.extension((ctx) => {
   "use strict";
 
-  const VERSION = "2.2.3";
+  const VERSION = "2.3.1";
   const BUILD_ID = `${VERSION}-history`;
   const API_KEY = "__codexDailyTokenUsage";
   const ROOT_ID = "codex-daily-token-usage";
@@ -2203,7 +2203,7 @@ codexPlus.extension((ctx) => {
 
   function formatCost(value) {
     if (!Number.isFinite(value)) return "—";
-    return `$${value.toFixed(value >= 1 ? 2 : value >= 0.01 ? 4 : 6)}`;
+    return `$${value.toFixed(2)}`;
   }
 
   function metricNumber(tokens, cost, priced = true) {
@@ -2702,6 +2702,8 @@ codexPlus.extension((ctx) => {
     // 原生标题栏可能在 geometrychange 之后才更新右侧内边距。
     (captionResizeObserver ??= new ResizeObserver(layoutWindowEntry)).observe(menu.parentElement);
     layoutWindowEntry();
+    // Windows 启动时窗口按钮区域可能晚于标题栏就位。
+    if (navigator.platform === "Win32") ctx.setTimeout(layoutWindowEntry, 1000);
   }
 
   function layoutWindowEntry() {
