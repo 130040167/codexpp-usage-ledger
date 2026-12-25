@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Usage Ledger
 // @namespace    codex-plus-plus
-// @version      2.3.1
+// @version      2.4.0
 // @description  使用 Codex++ 快照展示用量与工具执行。
 // @match        app://-/*
 // @run-at       document-start
@@ -10,7 +10,7 @@
 codexPlus.extension((ctx) => {
   "use strict";
 
-  const VERSION = "2.3.1";
+  const VERSION = "2.4.0";
   const BUILD_ID = `${VERSION}-history`;
   const API_KEY = "__codexDailyTokenUsage";
   const ROOT_ID = "codex-daily-token-usage";
