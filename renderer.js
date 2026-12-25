@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Usage Ledger
 // @namespace    codex-plus-plus
-// @version      2.4.0
+// @version      2.3.1
 // @description  使用 Codex++ 快照展示用量与工具执行。
 // @match        app://-/*
 // @run-at       document-start
@@ -10,8 +10,8 @@
 codexPlus.extension((ctx) => {
   "use strict";
 
-  const VERSION = "2.4.0";
-  const BUILD_ID = `${VERSION}-history`;
+  const VERSION = "2.3.1";
+  const BUILD_ID = `${VERSION}-caption-inset`;
   const API_KEY = "__codexDailyTokenUsage";
   const ROOT_ID = "codex-daily-token-usage";
   const PANEL_ID = "codex-daily-token-usage-panel";
@@ -576,8 +576,9 @@ codexPlus.extension((ctx) => {
         }
       }
       if (!response || ["unavailable", "not-ready", "error", "failed"].includes(response.status)) {
-        throw new Error(response?.enabled === false ? "宿主用量索引未启用" :
-          response?.scan?.storageError ? "宿主索引存储受限" : "宿主索引尚未就绪");
+        throw Object.assign(new Error(response?.enabled === false ? "宿主用量索引未启用" :
+          response?.scan?.storageError ? "宿主索引存储受限" : "宿主索引尚未就绪"),
+          { preparing: history && response?.status === "not-ready" && !response.scan?.storageError });
       }
       if (history && response.source !== COMMITTED_SOURCE &&
           !(response.status === "partial" && !response.source && response.scan?.processing)) {
@@ -591,7 +592,7 @@ codexPlus.extension((ctx) => {
         const permissionBlocked = error.code === "usage-history-disabled" || error.code === "execution-detail-disabled";
         remember(failures, key, {
           count,
-          retryAt: Date.now() + (permissionBlocked ? POLL_MS : BACKOFF_MS[Math.min(count - 1, BACKOFF_MS.length - 1)]),
+          retryAt: Date.now() + (error.preparing ? 0 : permissionBlocked ? POLL_MS : BACKOFF_MS[Math.min(count - 1, BACKOFF_MS.length - 1)]),
           message: error.message || "读取失败",
           permissionBlocked,
           unsupported: /未开放的路由|unknown bridge path/i.test(error.message || ""),
@@ -1090,6 +1091,13 @@ codexPlus.extension((ctx) => {
     if (value.scope === "current" && !value.sessionId) return Promise.resolve(null);
     includeTrend = includeTrend && !value.calendarDays;
     const key = selectionKey(value);
+    // 跨日或冷启动时先读今日汇总，面板可见时再补趋势。
+    if (includeTrend && !snapshots.has(key) &&
+        key === selectionKey({ ...localDayBounds(Date.now()), scope: "all", sessionId: "" })) {
+      return loadHistory(value, force, false).then(snapshot =>
+        snapshot && !destroyed && !document.hidden && opened && selectionKey(selection()) === key
+          ? loadHistory(value, force, true) : snapshot);
+    }
     const existing = historyWork.get(key);
     if (existing) {
       if (includeTrend && !existing.includesTrend) {
@@ -2722,7 +2730,13 @@ codexPlus.extension((ctx) => {
     const edge = area || windowsCaption;
     root.dataset.captionPlacement = edge ? "edge" : "menu";
     root.toggleAttribute("data-windows-caption", windowsCaption);
-    root.style.marginInlineEnd = edge ? `${barRight - safeRight + 4}px` : "";
+    // 原生安全区会随显示器缩放异步更新，用 CSS 同步扣除已预留的宽度。
+    if (windowsCaption && bar.classList.contains("pe-(--spacing-token-safe-header-right)")) {
+      const inset = area ? window.innerWidth - area.right : 137;
+      root.style.marginInlineEnd = `max(4px, calc(${inset + 4}px - var(--spacing-token-safe-header-right, 0px)))`;
+    } else {
+      root.style.marginInlineEnd = edge ? `${barRight - safeRight + 4}px` : "";
+    }
     root.toggleAttribute("data-compact", available < 148 || window.innerWidth <= 640);
     root.hidden = available < 44 || (!area && window.innerWidth < 520);
     if (root.hidden && opened) hidePanel();
@@ -4726,8 +4740,12 @@ codexPlus.extension((ctx) => {
     pollTimer = window.setTimeout(poll, POLL_MS);
     const day = dateKey(Date.now());
     if (day !== lastPollDate) {
-      if (!opened && selectedPeriod === "day" && selectedDate === lastPollDate) selectedDate = day;
+      const followToday = selectedPeriod === "day" && selectedDate === lastPollDate;
       lastPollDate = day;
+      if (followToday) {
+        selectedDate = day;
+        if (opened) refreshSelection();
+      }
       renderTrigger();
     }
     if (selectionTimer !== null) return;
